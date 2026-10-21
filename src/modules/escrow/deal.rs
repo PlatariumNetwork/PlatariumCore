@@ -146,6 +146,9 @@ mod tests {
         assert_eq!(fee_over - fee_m, MICRO_PLP_PER_PLP * 100 / 10_000);
         let one_k = 1_000 * MICRO_PLP_PER_PLP;
         let ten_k = 10_000 * MICRO_PLP_PER_PLP;
+        assert_eq!(deal_fee_uplp(one_k, false), 18 * MICRO_PLP_PER_PLP);
+        assert_eq!(deal_fee_uplp(ten_k, false), 162 * MICRO_PLP_PER_PLP);
+        assert_eq!(fee_m, 12_222 * MICRO_PLP_PER_PLP);
         assert!(deal_fee_uplp(ten_k, false) < deal_fee_uplp(one_k, false) * 10);
     }
 

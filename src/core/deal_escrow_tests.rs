@@ -261,7 +261,7 @@ fn mutual_confirm_pays_after_hold_and_not_before() {
     state.set_logical_time(10 + DEAL_PEACEFUL_HOLD - 1);
     assert!(confirm_accept(&state, &beneficiary, "d-hold", AMOUNT, &beneficiary, &node, "early").is_err());
     assert_eq!(state.get_escrow("d-hold").unwrap().status, EscrowStatus::Locked);
-    state.set_logical_time(10 + DEAL_PEACEFUL_HOLD);
+    state.set_logical_time(10 + DEAL_PEACEFUL_HOLD + 1);
     confirm_accept(&state, &beneficiary, "d-hold", AMOUNT, &beneficiary, &node, "pay").unwrap();
     assert_eq!(state.get_balance(&node), PEACEFUL);
     assert_eq!(state.get_balance(&beneficiary), AMOUNT - PEACEFUL);
@@ -502,7 +502,7 @@ fn dispute_fulfilled_pays_peaceful_fee_and_splits_premium() {
         &state, &creator, "d-ful", "dispute-fulfilled", &keys, &beneficiary, &node, "early",
     )
     .is_err());
-    state.set_logical_time(DEAL_PEACEFUL_HOLD);
+    state.set_logical_time(DEAL_PEACEFUL_HOLD + 1);
     dispute(
         &state, &creator, "d-ful", "dispute-fulfilled", &keys, &beneficiary, &node, "pay",
     )
@@ -525,7 +525,7 @@ fn five_matching_volunteers_share_the_same_premium() {
         &state, &creator, "d-five", "dispute-fulfilled", &keys, &beneficiary, &node, "open",
     )
     .unwrap();
-    state.set_logical_time(DEAL_PEACEFUL_HOLD);
+    state.set_logical_time(DEAL_PEACEFUL_HOLD + 1);
     dispute(
         &state, &creator, "d-five", "dispute-fulfilled", &keys, &beneficiary, &node, "pay",
     )
@@ -549,7 +549,7 @@ fn dispute_not_fulfilled_refunds_creator_minus_reserved() {
     )
     .is_ok());
     assert_eq!(state.get_balance(&creator), before - AMOUNT);
-    state.set_logical_time(DEAL_PEACEFUL_HOLD);
+    state.set_logical_time(DEAL_PEACEFUL_HOLD + 1);
     dispute(
         &state, &beneficiary, "d-nf", "dispute-not-fulfilled", &keys, &beneficiary, &node, "pay",
     )
@@ -580,7 +580,7 @@ fn second_settle_after_release_is_rejected() {
     lock_deal(&state, &creator, &beneficiary, &node, AMOUNT, "d-2");
     confirm_accept(&state, &creator, "d-2", AMOUNT, &beneficiary, &node, "c").unwrap();
     confirm_accept(&state, &beneficiary, "d-2", AMOUNT, &beneficiary, &node, "b").unwrap();
-    state.set_logical_time(DEAL_PEACEFUL_HOLD);
+    state.set_logical_time(DEAL_PEACEFUL_HOLD + 1);
     confirm_accept(&state, &beneficiary, "d-2", AMOUNT, &beneficiary, &node, "pay").unwrap();
     let node_paid = state.get_balance(&node);
     assert!(confirm_accept(&state, &creator, "d-2", AMOUNT, &beneficiary, &node, "again").is_err());
@@ -608,7 +608,7 @@ fn complaint_blocks_a_peaceful_release() {
         .unwrap();
     confirm_accept(&state, &creator, "d-cmp", AMOUNT, &beneficiary, &node, "c").unwrap();
     confirm_accept(&state, &beneficiary, "d-cmp", AMOUNT, &beneficiary, &node, "b").unwrap();
-    state.set_logical_time(DEAL_PEACEFUL_HOLD);
+    state.set_logical_time(DEAL_PEACEFUL_HOLD + 1);
     let _ = confirm_accept(&state, &beneficiary, "d-cmp", AMOUNT, &beneficiary, &node, "pay");
     assert_eq!(state.get_escrow("d-cmp").unwrap().status, EscrowStatus::Locked);
     assert_eq!(state.get_balance(&node), 0);
@@ -620,7 +620,7 @@ fn complaint_blocks_a_peaceful_release() {
         &state, &beneficiary, "d-cmp", "dispute-fulfilled", &keys, &beneficiary, &node, "open",
     )
     .unwrap();
-    state.set_logical_time(2_000 + DEAL_PEACEFUL_HOLD);
+    state.set_logical_time(2_000 + DEAL_PEACEFUL_HOLD + 1);
     dispute(
         &state, &beneficiary, "d-cmp", "dispute-fulfilled", &keys, &beneficiary, &node, "pay",
     )
@@ -707,7 +707,7 @@ fn either_party_files_one_appeal() {
             None,
         )
         .is_err());
-    state.set_logical_time(DEAL_PEACEFUL_HOLD);
+    state.set_logical_time(DEAL_PEACEFUL_HOLD + 1);
     assert!(confirm_accept(&state, &beneficiary, "d-ap", AMOUNT, &beneficiary, &node, "pay").is_err());
 }
 
@@ -745,7 +745,8 @@ fn mutual_cancel_stores_deadline_without_paying() {
     let e = state.get_escrow("d-mc").unwrap();
     assert_eq!(e.pending_outcome, "cancel");
     assert_eq!(e.pending_close_at, 50);
-    assert_eq!(e.pending_close_at + DEAL_PEACEFUL_HOLD, 50 + DEAL_PEACEFUL_HOLD);
+    assert_eq!(e.pending_deadline, 50 + DEAL_PEACEFUL_HOLD);
+    assert_eq!(e.phase, "PendingCancel");
     assert_eq!(state.get_balance(&creator), before - AMOUNT);
     assert_eq!(state.get_balance(&node), 0);
     assert_eq!(e.status, EscrowStatus::Locked);

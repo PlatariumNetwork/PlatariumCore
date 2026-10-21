@@ -603,6 +603,9 @@ impl State {
             panel_generation: 0,
             first_panel: Vec::new(),
             second_panel: Vec::new(),
+            phase: "Locked".into(),
+            pending_deadline: 0,
+            appeal_majority: Vec::new(),
         });
     }
 
@@ -764,6 +767,13 @@ impl State {
                 )
                 .into());
             }
+            if creator == beneficiary || creator == node.trim() || beneficiary == node.trim() {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules("deal lock needs three distinct keys".into())
+                        .to_string(),
+                )
+                .into());
+            }
             if asset.as_canonical() != Asset::PLP.as_canonical() {
                 return Err(StateError::Escrow(
                     EscrowError::InvalidRules("deal lock is PLP only".into()).to_string(),
@@ -860,6 +870,9 @@ impl State {
                 panel_generation: 0,
                 first_panel: Vec::new(),
                 second_panel: Vec::new(),
+                phase: "Locked".into(),
+                pending_deadline: 0,
+                appeal_majority: Vec::new(),
             },
         );
         Ok(())
@@ -1081,7 +1094,14 @@ impl State {
     }
 
     fn deal_hold_elapsed(now: u64, pending_close_at: u64, outcome: &str) -> bool {
-        !outcome.is_empty() && now >= pending_close_at.saturating_add(DEAL_PEACEFUL_HOLD)
+        !outcome.is_empty() && now > pending_close_at.saturating_add(DEAL_PEACEFUL_HOLD)
+    }
+
+    fn open_window(stored: &mut Escrow, now: u64, outcome: &str, phase: &str) {
+        stored.pending_close_at = now;
+        stored.pending_deadline = now.saturating_add(DEAL_PEACEFUL_HOLD);
+        stored.pending_outcome = outcome.to_string();
+        stored.phase = phase.to_string();
     }
 
     fn deal_party(entry: &Escrow, settler: &Address) -> bool {
@@ -1114,6 +1134,47 @@ impl State {
                     Self::credit_plp(ab, &k, n);
                 }
                 Self::credit_plp(ab, &entry.creator, entry.amount - reserved);
+            }
+            "cancel" | "dispute-unresolved" => {
+                Self::credit_plp(ab, &entry.creator, entry.amount);
+            }
+            "appeal-fulfilled" => {
+                Self::credit_plp(ab, &entry.node, peaceful);
+                if entry.pending_outcome == "dispute-fulfilled"
+                    || entry.pending_outcome == "dispute-not-fulfilled"
+                {
+                    for (k, n) in split_volunteer_premium(premium, &entry.volunteer_majority) {
+                        Self::credit_plp(ab, &k, n);
+                    }
+                    let party = if entry.pending_outcome == "dispute-fulfilled" {
+                        &entry.beneficiary
+                    } else {
+                        &entry.creator
+                    };
+                    Self::credit_plp(ab, party, entry.amount - reserved);
+                } else if entry.pending_outcome == "cancel" {
+                    Self::credit_plp(ab, &entry.beneficiary, entry.amount - peaceful);
+                } else {
+                    Self::credit_plp(ab, &entry.beneficiary, entry.amount - peaceful);
+                }
+                for (k, n) in split_volunteer_premium(entry.appeal_held, &entry.appeal_majority) {
+                    Self::credit_plp(ab, &k, n);
+                }
+            }
+            "appeal-not-fulfilled" => {
+                Self::credit_plp(ab, &entry.node, peaceful);
+                if entry.pending_outcome == "dispute-fulfilled" {
+                    Self::credit_plp(ab, &entry.creator, entry.amount - peaceful);
+                } else if entry.pending_outcome == "dispute-not-fulfilled" {
+                    Self::credit_plp(ab, &entry.beneficiary, entry.amount - peaceful);
+                } else if entry.pending_outcome == "cancel" {
+                    Self::credit_plp(ab, &entry.creator, entry.amount - peaceful);
+                } else {
+                    Self::credit_plp(ab, &entry.creator, entry.amount - peaceful);
+                }
+                for (k, n) in split_volunteer_premium(entry.appeal_held, &entry.appeal_majority) {
+                    Self::credit_plp(ab, &k, n);
+                }
             }
             _ => {}
         }
@@ -1179,7 +1240,8 @@ impl State {
                 .into());
             }
             "cancel" | "accept" | "complaint" | "appeal" | "panel-no-result"
-            | "seat-second-panel" | "dispute-fulfilled" | "dispute-not-fulfilled" => {
+            | "seat-second-panel" | "dispute-fulfilled" | "dispute-not-fulfilled"
+            | "dispute-unresolved" | "appeal-fulfilled" | "appeal-not-fulfilled" => {
                 if !party {
                     return Err(StateError::Escrow(
                         EscrowError::UnauthorizedSettler(auth_key.into()).to_string(),
@@ -1208,14 +1270,34 @@ impl State {
             .into());
         }
 
+        if matches!(stored.phase.as_str(), "PendingVerdict" | "InAppeal")
+            && !matches!(
+                auth_key,
+                "appeal"
+                    | "appeal-fulfilled"
+                    | "appeal-not-fulfilled"
+                    | "panel-no-result"
+                    | "seat-second-panel"
+                    | "dispute-fulfilled"
+                    | "dispute-not-fulfilled"
+                    | "dispute-unresolved"
+            )
+        {
+            return Err(StateError::Escrow(
+                EscrowError::InvalidRules("phase is closed to this tx".into()).to_string(),
+            )
+            .into());
+        }
+
         if auth_key == "complaint" {
-            if !stored.pending_outcome.is_empty() || stored.appealed {
+            if stored.phase != "Locked" || !stored.pending_outcome.is_empty() || stored.appealed {
                 return Err(StateError::Escrow(
                     EscrowError::InvalidRules("complaint is not from locked phase".into()).to_string(),
                 )
                 .into());
             }
             stored.complained = true;
+            stored.phase = "InDispute".into();
             Self::debit_for_escrow_lock_in_maps(
                 ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
             )?;
@@ -1235,6 +1317,15 @@ impl State {
                 )
                 .into());
             }
+            if matches!(
+                stored.phase.as_str(),
+                "PendingRelease" | "InDispute" | "PendingVerdict" | "InAppeal"
+            ) {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules("phase is closed to this tx".into()).to_string(),
+                )
+                .into());
+            }
             if from_creator {
                 stored.creator_cancelled = true;
             } else {
@@ -1245,8 +1336,7 @@ impl State {
                 && stored.pending_outcome.is_empty()
                 && !stored.complained
             {
-                stored.pending_close_at = now;
-                stored.pending_outcome = "cancel".into();
+                Self::open_window(stored, now, "cancel", "PendingCancel");
             }
             Self::debit_for_escrow_lock_in_maps(
                 ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
@@ -1267,6 +1357,12 @@ impl State {
                 )
                 .into());
             }
+            if now > stored.pending_deadline {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules("appeal window closed".into()).to_string(),
+                )
+                .into());
+            }
             let premium = stored
                 .reserved_fee
                 .saturating_sub(stored.peaceful_fee)
@@ -1274,6 +1370,7 @@ impl State {
             Self::debit_plp(ab, settler, premium)?;
             stored.appeal_held = stored.appeal_held.saturating_add(premium);
             stored.appealed = true;
+            stored.phase = "InAppeal".into();
             Self::debit_for_escrow_lock_in_maps(
                 ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
             )?;
@@ -1349,13 +1446,44 @@ impl State {
                 return Ok(());
             }
             if stored.pending_outcome.is_empty() {
-                stored.pending_close_at = now;
-                stored.pending_outcome = "accept".into();
+                Self::open_window(stored, now, "accept", "PendingRelease");
                 Self::debit_for_escrow_lock_in_maps(
                     ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
                 )?;
                 return Ok(());
             }
+        } else if auth_key == "dispute-unresolved" {
+            if stored.panel_generation != PANEL_GENERATION_SECOND || !stored.panel_no_result {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules("second panel still has a path".into()).to_string(),
+                )
+                .into());
+            }
+        } else if matches!(auth_key, "appeal-fulfilled" | "appeal-not-fulfilled") {
+            if !stored.appealed {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules("appeal is not on file".into()).to_string(),
+                )
+                .into());
+            }
+            let mut keys = bound.volunteer_majority.clone();
+            keys.sort();
+            keys.dedup();
+            keys.retain(|k| {
+                !k.is_empty()
+                    && k != &stored.creator
+                    && k != &stored.beneficiary
+                    && k != &stored.node
+                    && !stored.first_panel.iter().any(|p| p == k)
+            });
+            if keys.len() < 5 {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules("appeal panel cannot be seated".into()).to_string(),
+                )
+                .into());
+            }
+            keys.truncate(5);
+            stored.appeal_majority = keys;
         } else {
             if stored.pending_outcome.is_empty() {
                 let mut keys = bound.volunteer_majority.clone();
@@ -1373,8 +1501,7 @@ impl State {
                 stored.first_panel = keys;
                 stored.panel_instance = PANEL_INSTANCE_FIRST;
                 stored.panel_generation = PANEL_GENERATION_FIRST;
-                stored.pending_close_at = now;
-                stored.pending_outcome = auth_key.to_string();
+                Self::open_window(stored, now, auth_key, "PendingVerdict");
                 Self::debit_for_escrow_lock_in_maps(
                     ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
                 )?;
@@ -1395,9 +1522,14 @@ impl State {
             .into());
         }
 
-        if stored.appealed
-            || stored.pending_outcome == "cancel"
-            || !Self::deal_hold_elapsed(now, stored.pending_close_at, &stored.pending_outcome)
+        let immediate = matches!(
+            auth_key,
+            "appeal-fulfilled" | "appeal-not-fulfilled" | "dispute-unresolved"
+        );
+        if !immediate
+            && (stored.appealed
+                || stored.pending_outcome == "cancel"
+                || !Self::deal_hold_elapsed(now, stored.pending_close_at, &stored.pending_outcome))
         {
             return Err(StateError::Escrow(
                 EscrowError::InvalidRules("peaceful hold is still open".into()).to_string(),
@@ -1416,15 +1548,75 @@ impl State {
             expected_nonce,
         )?;
 
-        let outcome = stored.pending_outcome.clone();
+        let outcome = if immediate {
+            auth_key.to_string()
+        } else {
+            stored.pending_outcome.clone()
+        };
         let snapshot = stored.clone();
         Self::apply_deal_credits(ab, &snapshot, &outcome);
         stored.settle_tx_hash = settle_tx_hash.to_string();
-        stored.status = if outcome == "dispute-not-fulfilled" {
+        stored.phase = "Closed".into();
+        let refunded = matches!(
+            outcome.as_str(),
+            "dispute-not-fulfilled" | "cancel" | "dispute-unresolved"
+        ) || (outcome == "appeal-not-fulfilled"
+            && stored.pending_outcome != "dispute-not-fulfilled")
+            || (outcome == "appeal-fulfilled" && stored.pending_outcome == "dispute-not-fulfilled");
+        stored.status = if refunded {
             EscrowStatus::Refunded
         } else {
             EscrowStatus::Released
         };
+        Ok(())
+    }
+
+    /// Protocol step: after the deadline block, before later user txs.
+    pub fn apply_deal_windows(&self) -> Result<()> {
+        let now = self.logical_time();
+        let ids: Vec<String> = {
+            let ce = self.contact_escrows.read().unwrap();
+            ce.iter()
+                .filter(|(_, e)| {
+                    e.purpose == PURPOSE_DEAL
+                        && e.status == EscrowStatus::Locked
+                        && e.settle_tx_hash.is_empty()
+                        && !e.appealed
+                        && !e.pending_outcome.is_empty()
+                        && now > e.pending_deadline
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for id in ids {
+            let mut ab_arc = self.asset_balances.write().unwrap();
+            let mut ce_arc = self.contact_escrows.write().unwrap();
+            let ab = Arc::make_mut(&mut ab_arc);
+            let ce = Arc::make_mut(&mut ce_arc);
+            let Some(stored) = ce.get_mut(&id) else {
+                continue;
+            };
+            if stored.status != EscrowStatus::Locked || stored.appealed {
+                continue;
+            }
+            if now <= stored.pending_deadline {
+                continue;
+            }
+            let snapshot = stored.clone();
+            let pay = if snapshot.pending_outcome == "cancel" {
+                "cancel"
+            } else {
+                snapshot.pending_outcome.as_str()
+            };
+            Self::apply_deal_credits(ab, &snapshot, pay);
+            stored.settle_tx_hash = format!("window:{id}");
+            stored.phase = "Closed".into();
+            stored.status = if matches!(pay, "cancel" | "dispute-not-fulfilled") {
+                EscrowStatus::Refunded
+            } else {
+                EscrowStatus::Released
+            };
+        }
         Ok(())
     }
 

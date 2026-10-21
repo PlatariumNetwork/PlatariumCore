@@ -124,6 +124,14 @@ pub struct Escrow {
     pub first_panel: Vec<String>,
     #[serde(default)]
     pub second_panel: Vec<String>,
+    /// Locked, PendingRelease, PendingCancel, InDispute, PendingVerdict, InAppeal.
+    #[serde(default)]
+    pub phase: String,
+    /// Opening height plus 86,400. Compared as a block height.
+    #[serde(default)]
+    pub pending_deadline: u64,
+    #[serde(default)]
+    pub appeal_majority: Vec<String>,
 }
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
