@@ -50,7 +50,34 @@ pub fn sign_with_both_keys<T: serde::Serialize>(
     let main_signature = sign_message(&main_private_key, message)?;
     let hkdf_signature = sign_message(&hkdf_private_key, message)?;
     
-    Ok(DualSignature {
+    Ok(dual_from_parts(hash_hex, main_signature, hkdf_signature))
+}
+
+/// Signs with the BIP32 account key as `sig_main` and the HKDF key as `sig_derived`.
+/// `tx.from` must be that account address so the fee is charged to the funded wallet.
+pub fn sign_with_account_and_hkdf<T: serde::Serialize>(
+    message: &T,
+    account_private_key: &SecretKey,
+    mnemonic: &str,
+    alphanumeric_part: &str,
+) -> Result<DualSignature> {
+    let seed = generate_master_seed(mnemonic, alphanumeric_part)?;
+    let hkdf_key_info = format!("hkdfKey-{}", alphanumeric_part);
+    let hkdf_private_key_bytes = derive_hkdf_key(&seed, hkdf_key_info.as_bytes())?;
+    let hkdf_private_key = SecretKey::from_slice(&hkdf_private_key_bytes)
+        .map_err(|e| PlatariumError::Crypto(format!("Invalid HKDF private key: {}", e)))?;
+    let hash = hash_message(message)?;
+    let main_signature = sign_message(account_private_key, message)?;
+    let hkdf_signature = sign_message(&hkdf_private_key, message)?;
+    Ok(dual_from_parts(hex::encode(hash), main_signature, hkdf_signature))
+}
+
+fn dual_from_parts(
+    hash_hex: String,
+    main_signature: crate::signature::SignatureComponents,
+    hkdf_signature: crate::signature::SignatureComponents,
+) -> DualSignature {
+    DualSignature {
         hash: hash_hex,
         signatures: vec![
             SignatureWithType {
@@ -70,7 +97,7 @@ pub fn sign_with_both_keys<T: serde::Serialize>(
                 signature_compact: hkdf_signature.signature_compact,
             },
         ],
-    })
+    }
 }
 
 /// Canonical wallet address (`Px` + compressed main signing pubkey) for a mnemonic.

@@ -23,7 +23,7 @@ use crate::core::validator_selection::{
 };
 use crate::error::{PlatariumError, Result};
 use crate::signature::normalize_signature_hex;
-use crate::signer::sign_with_both_keys;
+use crate::signer::{sign_with_account_and_hkdf, sign_with_both_keys};
 use crate::{
     generate_alphanumeric_part, generate_mnemonic, validate_mnemonic, verify_signature, KeyGenerator,
 };
@@ -1090,9 +1090,24 @@ pub fn dispatch_rpc(method: &str, params: &Value) -> Result<String> {
             if !validate_mnemonic(&mnemonic) {
                 return Err(PlatariumError::State("Invalid mnemonic phrase".into()));
             }
-            // C1: `from` must bind to the HKDF main signing key (not BIP32 generate_keys pubkey).
-            let from = crate::signer::signing_address_from_mnemonic(&mnemonic, &alphanumeric)?;
-            let _ = _from_param;
+            // Fee is charged to `tx.from`. Keep the caller's BIP32 account when it
+            // belongs to this seed — that is the address the wallet shows and funds.
+            // The HKDF address is only used when the caller asked for it (or omitted one).
+            let hkdf_from =
+                crate::signer::signing_address_from_mnemonic(&mnemonic, &alphanumeric)?;
+            let seed_hint = params
+                .get("seed_index")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0) as u32;
+            let (from, account_key) = if _from_param.is_empty()
+                || crate::core::transaction::pubkey_binds_to_from(&_from_param, &hkdf_from)
+            {
+                (hkdf_from, None)
+            } else {
+                let (addr, sk) =
+                    bip32_account_for_from(&mnemonic, &alphanumeric, &_from_param, seed_hint)?;
+                (addr, Some(sk))
+            };
             let reads_vec: Vec<String> = serde_json::from_str(&reads)
                 .map_err(|e| PlatariumError::State(format!("invalid reads JSON: {}", e)))?;
             let writes_vec: Vec<String> = serde_json::from_str(&writes)
@@ -1186,7 +1201,11 @@ pub fn dispatch_rpc(method: &str, params: &Value) -> Result<String> {
                 settle_payee: settle_payee.clone(),
                 settle_node: settle_node.clone(),
             };
-            let sig_result = sign_with_both_keys(&message, &mnemonic, &alphanumeric)?;
+            let sig_result = if let Some(sk) = account_key.as_ref() {
+                sign_with_account_and_hkdf(&message, sk, &mnemonic, &alphanumeric)?
+            } else {
+                sign_with_both_keys(&message, &mnemonic, &alphanumeric)?
+            };
             let sig_main = normalize_signature_hex(&sig_result.signatures[0].signature_compact);
             let sig_derived = normalize_signature_hex(&sig_result.signatures[1].signature_compact);
             let pub_main = sig_result.signatures[0].pub_key.clone();
@@ -1241,6 +1260,43 @@ pub fn dispatch_rpc(method: &str, params: &Value) -> Result<String> {
 
         other => Err(PlatariumError::State(format!("unknown method: {}", other))),
     }
+}
+
+/// BIP32 account whose address matches `requested`, plus its signing key.
+fn bip32_account_for_from(
+    mnemonic: &str,
+    alphanumeric: &str,
+    requested: &str,
+    hint: u32,
+) -> Result<(String, secp256k1::SecretKey)> {
+    let mut order = Vec::with_capacity(34);
+    order.push(hint);
+    for index in 0..=32u32 {
+        if index != hint {
+            order.push(index);
+        }
+    }
+    for index in order {
+        let key_gen = KeyGenerator::new(index, None, None, None)?;
+        let keys = key_gen.restore_keys(mnemonic, alphanumeric, index, None)?;
+        if !crate::core::transaction::pubkey_binds_to_from(requested, &keys.public_key) {
+            continue;
+        }
+        let hex_part = keys
+            .private_key
+            .strip_prefix("PSx")
+            .unwrap_or(keys.private_key.as_str());
+        let bytes = hex::decode(hex_part).map_err(|e| {
+            PlatariumError::Crypto(format!("account private key: {}", e))
+        })?;
+        let sk = secp256k1::SecretKey::from_slice(&bytes)
+            .map_err(|e| PlatariumError::Crypto(format!("account private key: {}", e)))?;
+        return Ok((keys.public_key, sk));
+    }
+    Err(PlatariumError::State(format!(
+        "account {} is not derived from this seed",
+        requested
+    )))
 }
 
 pub fn handle_rpc_line(line: &str) -> String {
