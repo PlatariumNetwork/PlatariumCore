@@ -3,6 +3,7 @@
 //! Applications (contact messaging, P2P deals, ads) set `purpose` and rules.
 //! No social-graph semantics live here.
 
+pub mod conditions;
 pub mod deal;
 pub mod rules;
 pub mod types;
@@ -10,6 +11,11 @@ pub mod types;
 #[cfg(test)]
 mod engine_tests;
 
+pub use conditions::{
+    conditions_hash, parse_conditions, split_beneficiary_credit, validate_conditions,
+    validate_for_deal, Condition, ConditionError, CONDITION_PREFIX, MAX_CONDITIONS,
+    MAX_FEE_BPS_TOTAL,
+};
 pub use deal::{
     deal_fee_uplp, deal_rules, hash_deal_terms, split_volunteer_premium, DEAL_PEACEFUL_HOLD,
     PANEL_GENERATION_FIRST, PANEL_GENERATION_SECOND, PANEL_INSTANCE_FIRST, PURPOSE_DEAL,

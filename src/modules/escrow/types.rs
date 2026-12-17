@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::conditions::Condition;
 use super::rules::EscrowRules;
 
 pub const TX_KIND_ESCROW_LOCK: &str = "escrow_lock";
@@ -132,6 +133,12 @@ pub struct Escrow {
     pub pending_deadline: u64,
     #[serde(default)]
     pub appeal_majority: Vec<String>,
+    /// Extra terms bound at lock (for example a deducted commission). Empty on older deals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<Condition>,
+    /// SHA-256 of `conditions`; empty when there are none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub conditions_hash: String,
 }
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]

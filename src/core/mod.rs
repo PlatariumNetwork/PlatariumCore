@@ -33,6 +33,8 @@ pub mod rpc_security;
 pub mod kernel;
 
 #[cfg(test)]
+mod deal_conditions_tests;
+#[cfg(test)]
 mod deal_escrow_tests;
 #[cfg(test)]
 mod deal_close_table_tests;

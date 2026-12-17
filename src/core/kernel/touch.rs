@@ -83,6 +83,12 @@ pub fn conflict_touch_set_with_state(tx: &Transaction, state: Option<&State>) ->
                 if !entry.node.is_empty() {
                     set.insert(entry.node);
                 }
+                // Commission recipients are credited at settle, so they must conflict.
+                for c in &entry.conditions {
+                    if !c.recipient_is_role() {
+                        set.insert(c.recipient_address());
+                    }
+                }
             }
         }
         // Escrow lock: settle_payee/settle_node on the lock tx are the bindings being fixed.
@@ -92,6 +98,13 @@ pub fn conflict_touch_set_with_state(tx: &Transaction, state: Option<&State>) ->
             }
             if let Some(node) = tx.settle_node.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 set.insert(node.to_string());
+            }
+            if let Ok(conditions) = tx.lock_conditions() {
+                for c in &conditions {
+                    if !c.recipient_is_role() {
+                        set.insert(c.recipient_address());
+                    }
+                }
             }
         }
     }

@@ -223,6 +223,15 @@ impl Transaction {
         }
     }
 
+    /// Lock-time conditions carried in `writes` as `cond:<json>` entries. Part of the
+    /// signed payload because `writes` is hashed. Malformed entries are an error, never ignored.
+    pub fn lock_conditions(
+        &self,
+    ) -> std::result::Result<Vec<crate::modules::escrow::conditions::Condition>, String> {
+        crate::modules::escrow::conditions::parse_conditions(self.writes.iter())
+            .map_err(|e| e.to_string())
+    }
+
     /// Escrow id from `escrow_id` or legacy `request_id_hash`.
     pub fn escrow_id(&self) -> Option<&str> {
         self.escrow_id

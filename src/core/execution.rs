@@ -176,7 +176,10 @@ impl ExecutionLogic {
                     PlatariumError::State("missing escrow_id".into())
                 })?;
                 let purpose = tx.purpose.as_deref().unwrap_or("contact");
-                state.escrow_lock(
+                let conditions = tx.lock_conditions().map_err(|e| {
+                    PlatariumError::State(format!("invalid escrow conditions: {e}"))
+                })?;
+                state.escrow_lock_with_conditions(
                     &tx.from,
                     rid,
                     tx.settle_payee.as_deref().unwrap_or(""),
@@ -189,6 +192,7 @@ impl ExecutionLogic {
                     &tx.hash,
                     tx.fee_uplp,
                     Some(tx.nonce),
+                    conditions,
                 )
             }
             Some(TX_KIND_ESCROW_SETTLE) => {

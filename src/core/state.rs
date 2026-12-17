@@ -16,6 +16,9 @@ use crate::core::asset::Asset;
 use crate::core::contact_escrow::{ContactEscrowEntry, EscrowOutcome};
 use crate::core::transaction::{Transaction, TransactionValidationError};
 use crate::modules::contacteconomy::{contact_default_rules, PURPOSE_CONTACT, PURPOSE_DEAL};
+use crate::modules::escrow::conditions::{
+    conditions_hash, split_beneficiary_credit, validate_for_deal, Condition,
+};
 use crate::modules::escrow::deal::{
     deal_fee_uplp, deal_rules, hash_deal_terms, split_volunteer_premium, DEAL_PEACEFUL_HOLD,
     PANEL_GENERATION_FIRST, PANEL_GENERATION_SECOND, PANEL_INSTANCE_FIRST,
@@ -154,6 +157,10 @@ impl StateSnapshot {
             hasher.update([entry.status as u8]);
             hasher.update(entry.purpose.as_bytes());
             hasher.update(entry.rules_hash.as_bytes());
+            if !entry.conditions_hash.is_empty() {
+                hasher.update(b"cond:");
+                hasher.update(entry.conditions_hash.as_bytes());
+            }
         }
         hex::encode(hasher.finalize())
     }
@@ -606,6 +613,8 @@ impl State {
             phase: "Locked".into(),
             pending_deadline: 0,
             appeal_majority: Vec::new(),
+            conditions: Vec::new(),
+            conditions_hash: String::new(),
         });
     }
 
@@ -749,6 +758,55 @@ impl State {
         fee_uplp: u128,
         expected_nonce: Option<u64>,
     ) -> Result<()> {
+        self.escrow_lock_with_conditions(
+            creator,
+            escrow_id,
+            beneficiary,
+            node,
+            amount,
+            asset,
+            purpose,
+            expires_at,
+            created_at,
+            lock_tx_hash,
+            fee_uplp,
+            expected_nonce,
+            Vec::new(),
+        )
+    }
+
+    /// [`Self::escrow_lock`] plus lock-time conditions (for example a deducted commission).
+    /// Conditions are only valid on deals, are validated before anything is debited, and
+    /// are immutable once stored.
+    pub fn escrow_lock_with_conditions(
+        &self,
+        creator: &Address,
+        escrow_id: &str,
+        beneficiary: &str,
+        node: &str,
+        amount: u128,
+        asset: &Asset,
+        purpose: &str,
+        expires_at: u64,
+        created_at: u64,
+        lock_tx_hash: &str,
+        fee_uplp: u128,
+        expected_nonce: Option<u64>,
+        conditions: Vec<Condition>,
+    ) -> Result<()> {
+        if !conditions.is_empty() {
+            if purpose != PURPOSE_DEAL {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules("conditions are only valid on a deal".into())
+                        .to_string(),
+                )
+                .into());
+            }
+            validate_for_deal(&conditions, creator, beneficiary).map_err(|e| {
+                StateError::Escrow(EscrowError::InvalidRules(e.to_string()).to_string())
+            })?;
+        }
+        let conditions_hash = conditions_hash(&conditions);
         if escrow_id.is_empty() || amount == 0 {
             return Err(StateError::Escrow(EscrowError::InvalidRules("empty id/amount".into()).to_string()).into());
         }
@@ -873,6 +931,8 @@ impl State {
                 phase: "Locked".into(),
                 pending_deadline: 0,
                 appeal_majority: Vec::new(),
+                conditions,
+                conditions_hash,
             },
         );
         Ok(())
@@ -1108,6 +1168,34 @@ impl State {
         settler == &entry.creator || settler == &entry.beneficiary
     }
 
+    /// Pays the beneficiary's share of a deal, first paying out every lock-time condition
+    /// (for example a commission). Conditions only ever reduce the beneficiary's credit;
+    /// the creator's refunds, the node fee and the volunteer premium are never touched.
+    fn credit_beneficiary(
+        ab: &mut HashMap<(Address, String), u128>,
+        entry: &Escrow,
+        gross: u128,
+    ) {
+        let (payouts, net) = split_beneficiary_credit(&entry.conditions, gross);
+        for (to, amount) in payouts {
+            Self::credit_plp(ab, &to, amount);
+        }
+        Self::credit_plp(ab, &entry.beneficiary, net);
+    }
+
+    fn credit_party(
+        ab: &mut HashMap<(Address, String), u128>,
+        entry: &Escrow,
+        party: &Address,
+        amount: u128,
+    ) {
+        if party == &entry.beneficiary {
+            Self::credit_beneficiary(ab, entry, amount);
+        } else {
+            Self::credit_plp(ab, party, amount);
+        }
+    }
+
     fn apply_deal_credits(
         ab: &mut HashMap<(Address, String), u128>,
         entry: &Escrow,
@@ -1119,14 +1207,14 @@ impl State {
         match outcome {
             "accept" => {
                 Self::credit_plp(ab, &entry.node, peaceful);
-                Self::credit_plp(ab, &entry.beneficiary, entry.amount - peaceful);
+                Self::credit_beneficiary(ab, entry, entry.amount - peaceful);
             }
             "dispute-fulfilled" => {
                 Self::credit_plp(ab, &entry.node, peaceful);
                 for (k, n) in split_volunteer_premium(premium, &entry.volunteer_majority) {
                     Self::credit_plp(ab, &k, n);
                 }
-                Self::credit_plp(ab, &entry.beneficiary, entry.amount - reserved);
+                Self::credit_beneficiary(ab, entry, entry.amount - reserved);
             }
             "dispute-not-fulfilled" => {
                 Self::credit_plp(ab, &entry.node, peaceful);
@@ -1151,11 +1239,11 @@ impl State {
                     } else {
                         &entry.creator
                     };
-                    Self::credit_plp(ab, party, entry.amount - reserved);
+                    Self::credit_party(ab, entry, party, entry.amount - reserved);
                 } else if entry.pending_outcome == "cancel" {
-                    Self::credit_plp(ab, &entry.beneficiary, entry.amount - peaceful);
+                    Self::credit_beneficiary(ab, entry, entry.amount - peaceful);
                 } else {
-                    Self::credit_plp(ab, &entry.beneficiary, entry.amount - peaceful);
+                    Self::credit_beneficiary(ab, entry, entry.amount - peaceful);
                 }
                 for (k, n) in split_volunteer_premium(entry.appeal_held, &entry.appeal_majority) {
                     Self::credit_plp(ab, &k, n);
@@ -1166,7 +1254,7 @@ impl State {
                 if entry.pending_outcome == "dispute-fulfilled" {
                     Self::credit_plp(ab, &entry.creator, entry.amount - peaceful);
                 } else if entry.pending_outcome == "dispute-not-fulfilled" {
-                    Self::credit_plp(ab, &entry.beneficiary, entry.amount - peaceful);
+                    Self::credit_beneficiary(ab, entry, entry.amount - peaceful);
                 } else if entry.pending_outcome == "cancel" {
                     Self::credit_plp(ab, &entry.creator, entry.amount - peaceful);
                 } else {
@@ -1903,7 +1991,10 @@ impl State {
                 let beneficiary = tx.settle_payee.as_deref().unwrap_or("");
                 let node = tx.settle_node.as_deref().unwrap_or("");
                 let expires_at = tx.expires_at.unwrap_or(0);
-                self.escrow_lock(
+                let conditions = tx
+                    .lock_conditions()
+                    .map_err(|e| StateError::Escrow(EscrowError::InvalidRules(e).to_string()))?;
+                self.escrow_lock_with_conditions(
                     &tx.from,
                     rid,
                     beneficiary,
@@ -1916,6 +2007,7 @@ impl State {
                     &tx.hash,
                     tx.fee_uplp,
                     Some(tx.nonce),
+                    conditions,
                 )
             }
             TX_KIND_ESCROW_SETTLE => {
