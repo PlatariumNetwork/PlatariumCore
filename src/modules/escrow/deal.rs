@@ -95,8 +95,6 @@ pub const DEAL_DISPUTE_TTL: u64 = 7 * DEAL_DAY;
 pub const DEAL_APPEAL_TTL: u64 = 7 * DEAL_DAY;
 /// Smallest deal. Keeps dust deals from filling state: 1 PLP.
 pub const DEAL_MIN_AMOUNT_UPLP: u128 = MICRO_PLP_PER_PLP;
-/// A closed deal keeps its heavy fields (panels, terms bytes) this long, then is compacted.
-pub const DEAL_RETENTION: u64 = 30 * DEAL_DAY;
 
 /// Split `premium` among majority keys. Remainder μPLP goes one at a time in sort order.
 pub fn split_volunteer_premium(premium: u128, keys: &[String]) -> Vec<(String, u128)> {

@@ -27,7 +27,7 @@ file see them.
 | Close or cancel requested | `pending_deadline` = request time + 1 day | The pending outcome is paid |
 | Complaint, no verdict | `stall_deadline` = complaint time + 7 days | `dispute-unresolved`: full refund to the creator, status `Refunded` |
 | Appeal, no appeal verdict | `stall_deadline` = appeal time + 7 days | First-instance verdict stands; the appeal fee goes back to the appellant |
-| Closed | `closed_at` + 30 days | Terms bytes and panels are dropped; the ledger fields stay |
+| Closed | never | Stays in state in full, forever. `closed_at` records when it closed |
 
 Deals created before this change carry no deadline. The first sweep that sees them stamps
 one from the current clock, so they get a normal window instead of living forever.
@@ -35,8 +35,8 @@ one from the current clock, so they get a normal window instead of living foreve
 ## Rules that keep the state small
 
 - Minimum amount: `DEAL_MIN_AMOUNT_UPLP` (1 PLP). A dust deal costs a state entry for nothing.
-- Retention compaction: closed deals shed `terms` and the verdict panels after
-  `DEAL_RETENTION`.
+- Closed deals are history. They are never deleted or trimmed: parties, terms, panels,
+  outcome and hashes stay in state for good.
 - Terms are bound: a lock may carry one `terms:<bytes>` entry in `writes`; its hash is stored
   as `terms_hash`, and settlement must present the same bytes.
 
@@ -61,4 +61,3 @@ the sweep and will diverge.
   verdict now ends in a refund after 7 days instead of freezing, but real verdicts still
   need their own signature design.
 - A cap on open deals per address.
-- Deleting closed escrows outright (today they are compacted, not removed).

@@ -21,7 +21,6 @@ use crate::modules::escrow::conditions::{
 };
 use crate::modules::escrow::deal::{
     DEAL_APPEAL_TTL, DEAL_DEFAULT_TTL, DEAL_DISPUTE_TTL, DEAL_MAX_CLOCK_STEP, DEAL_MIN_AMOUNT_UPLP,
-    DEAL_RETENTION,
     deal_fee_uplp, deal_rules, hash_deal_terms, split_volunteer_premium, DEAL_PEACEFUL_HOLD,
     PANEL_GENERATION_FIRST, PANEL_GENERATION_SECOND, PANEL_INSTANCE_FIRST,
 };
@@ -1732,7 +1731,7 @@ impl State {
     /// - idle `Locked` deal past `lock_deadline`: refund the creator (`expire`);
     /// - complaint with no verdict past `stall_deadline`: `dispute-unresolved`;
     /// - appeal with no verdict past `stall_deadline`: first verdict stands, fee returned;
-    /// - closed deals past the retention window: compact heavy fields.
+    /// - closed deals are never touched: they stay in state as history.
     ///
     /// Deals locked before deadlines existed get theirs from the first sweep.
     pub fn apply_deal_windows(&self) -> Result<Vec<String>> {
@@ -1754,8 +1753,8 @@ impl State {
             let Some(stored) = ce.get_mut(&id) else {
                 continue;
             };
+            // Closed deals are history and stay in state exactly as they were closed.
             if stored.status != EscrowStatus::Locked || !stored.settle_tx_hash.is_empty() {
-                Self::compact_closed(stored, now);
                 continue;
             }
             // Deadlines for deals that predate them.
@@ -1842,19 +1841,6 @@ impl State {
         }
         out.retain(|a| !a.is_empty());
         out
-    }
-
-    /// Drop the bulky fields of a long-closed deal. Identity, parties, amounts, outcome
-    /// and hashes stay, so history and replay checks still work.
-    fn compact_closed(stored: &mut Escrow, now: u64) {
-        if stored.closed_at == 0 || now <= stored.closed_at.saturating_add(DEAL_RETENTION) {
-            return;
-        }
-        stored.terms = Vec::new();
-        stored.first_panel = Vec::new();
-        stored.second_panel = Vec::new();
-        stored.volunteer_majority = Vec::new();
-        stored.appeal_majority = Vec::new();
     }
 
     /// Settle with distinct auth / rules / status keys (cancel may apply reject rules).

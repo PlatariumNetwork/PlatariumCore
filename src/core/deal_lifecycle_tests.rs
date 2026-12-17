@@ -14,7 +14,7 @@ use crate::modules::escrow::types::EscrowStatus;
 use crate::modules::escrow::{
     DEAL_MAX_CLOCK_STEP,
     Condition, Escrow, DEAL_APPEAL_TTL, DEAL_DEFAULT_TTL, DEAL_DISPUTE_TTL, DEAL_MAX_TTL,
-    DEAL_MIN_AMOUNT_UPLP, DEAL_MIN_TTL, DEAL_PEACEFUL_HOLD, DEAL_RETENTION,
+    DEAL_MIN_AMOUNT_UPLP, DEAL_MIN_TTL, DEAL_PEACEFUL_HOLD,
 };
 use std::collections::HashSet;
 
@@ -455,22 +455,21 @@ fn clock_never_runs_backwards_and_timestamp_zero_is_inert() {
 }
 
 #[test]
-fn closed_deals_are_compacted_after_the_retention_window() {
+fn closed_deals_stay_in_state_in_full_forever() {
     let state = funded();
     lock(&state, "old");
     at(&state, DEAL_DEFAULT_TTL + 1);
-    let closed_at = escrow(&state, "old").closed_at;
-    assert!(!escrow(&state, "old").terms.is_empty());
+    let closed = escrow(&state, "old");
+    assert_eq!(closed.status, EscrowStatus::Expired);
+    assert!(!closed.terms.is_empty());
+    let root = state.snapshot().compute_state_root();
 
-    at(&state, closed_at + DEAL_RETENTION);
-    assert!(!escrow(&state, "old").terms.is_empty(), "still inside retention");
-    at(&state, closed_at + DEAL_RETENTION + 1);
-    let e = escrow(&state, "old");
-    assert!(e.terms.is_empty());
-    assert!(e.first_panel.is_empty() && e.volunteer_majority.is_empty());
-    assert_eq!(e.status, EscrowStatus::Expired, "identity and outcome stay");
-    assert_eq!(e.amount, AMOUNT);
-    assert!(!e.terms_hash.is_empty());
+    // Years of later blocks neither delete nor trim a closed deal.
+    for year in 1..=5u64 {
+        at(&state, closed.closed_at + year * 365 * 86_400);
+    }
+    assert_eq!(escrow(&state, "old"), closed);
+    assert_eq!(state.snapshot().compute_state_root(), root);
 }
 
 fn tx(from: &str, to: &str, kind: &str, id: &str, writes: &[&str], nonce: u64) -> Transaction {
