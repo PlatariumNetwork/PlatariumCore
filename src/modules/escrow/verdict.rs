@@ -226,14 +226,35 @@ pub fn tally(
     }
 }
 
+/// Entropy of one block: its timestamp and the ordered list of its tx hashes. Nobody who
+/// signs a tx knows the other txs of the block that will carry it, nor its exact time, so a
+/// seating that mixes this in cannot be ground offline by picking a favourable tx hash.
+pub fn block_entropy<'a>(timestamp: u64, tx_hashes: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"platarium-block-entropy-v1");
+    h.update(timestamp.to_be_bytes());
+    for t in tx_hashes {
+        h.update((t.len() as u32).to_be_bytes());
+        h.update(t.as_bytes());
+    }
+    h.finalize().into()
+}
+
 /// Deterministic seed for one seating: no input is chosen by a party after the fact.
-pub fn panel_seed(escrow_id: &str, terms_hash: &str, stage: Stage, seating_tx: &str) -> [u8; 32] {
+pub fn panel_seed(
+    escrow_id: &str,
+    terms_hash: &str,
+    stage: Stage,
+    seating_tx: &str,
+    block_seed: &[u8; 32],
+) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(PANEL_DOMAIN.as_bytes());
     h.update(Sha256::digest(escrow_id.as_bytes()));
     h.update(terms_hash.as_bytes());
     h.update([stage.seed_byte()]);
     h.update(seating_tx.as_bytes());
+    h.update(block_seed);
     h.finalize().into()
 }
 
@@ -456,7 +477,7 @@ mod tests {
     #[test]
     fn seating_is_deterministic_and_needs_five() {
         let roster: Vec<String> = (0..12).map(|i| format!("Px{i:02}")).collect();
-        let seed = panel_seed("e", "t", Stage::First, "tx1");
+        let seed = panel_seed("e", "t", Stage::First, "tx1", &[0u8; 32]);
         let a = seat_panel(&seed, &roster).unwrap();
         let mut shuffled = roster.clone();
         shuffled.reverse();
@@ -465,11 +486,41 @@ mod tests {
         assert_eq!(a.iter().collect::<BTreeSet<_>>().len(), PANEL_SIZE);
         assert!(a.iter().all(|k| roster.contains(k)));
 
-        assert_ne!(a, seat_panel(&panel_seed("e", "t", Stage::Appeal, "tx1"), &roster).unwrap());
-        assert_ne!(a, seat_panel(&panel_seed("e2", "t", Stage::First, "tx1"), &roster).unwrap());
+        assert_ne!(a, seat_panel(&panel_seed("e", "t", Stage::Appeal, "tx1", &[0u8; 32]), &roster).unwrap());
+        let other_block = block_entropy(7, ["a", "b"]);
+        assert_ne!(
+            a,
+            seat_panel(&panel_seed("e", "t", Stage::First, "tx1", &other_block), &roster).unwrap(),
+            "a different block draws a different panel"
+        );
+        assert_eq!(block_entropy(7, ["a", "b"]), other_block);
+        assert_ne!(block_entropy(7, ["a", "b"]), block_entropy(8, ["a", "b"]));
+        assert_ne!(block_entropy(7, ["a", "b"]), block_entropy(7, ["b", "a"]));
+        assert_ne!(a, seat_panel(&panel_seed("e2", "t", Stage::First, "tx1", &[0u8; 32]), &roster).unwrap());
         assert!(seat_panel(&seed, &roster[..4]).is_none());
         // Duplicates do not pad a short roster.
         let padded = vec!["a".to_string(), "a".to_string(), "b".into(), "c".into(), "d".into()];
         assert!(seat_panel(&seed, &padded).is_none());
+    }
+
+    /// A vote signed by the wallet extension (JavaScript) must verify here. The fixture was
+    /// produced by `PlatariumWalletExtension/scripts/test-vote.mjs`.
+    #[test]
+    fn a_vote_signed_by_the_wallet_verifies_in_core() {
+        let vote = SignedVote {
+            stage: Stage::First,
+            volunteer: "Px03653d80153e8bc20d9f648e0ce65a978858693747108442a74e54dbdb46811a49".into(),
+            verdict: Verdict::Fulfilled,
+            signature: "99abcf89cbb58c29dd275ae6659f484d0286e9aa20905a9321618530eb7e3ebb1b368d8921a853a3a9dccd1727718478a5ad1f0d5322d7a2710b5ce3e5938026".into(),
+        };
+        let terms_hash = "ab".repeat(32);
+        assert!(vote.verify("deal-1", &terms_hash));
+        assert!(!vote.verify("deal-2", &terms_hash));
+        let flipped = SignedVote { verdict: Verdict::NotFulfilled, ..vote.clone() };
+        assert!(!flipped.verify("deal-1", &terms_hash));
+        assert_eq!(
+            vote.to_write(),
+            format!("vote:first:{}:fulfilled:{}", vote.volunteer, vote.signature)
+        );
     }
 }

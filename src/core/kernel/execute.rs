@@ -31,6 +31,7 @@ pub fn clone_state(state: &State) -> State {
     let s = State::new();
     s.restore(&state.snapshot());
     s.set_logical_time(state.logical_time());
+    s.set_block_seed(state.block_seed());
     s
 }
 
@@ -58,7 +59,11 @@ pub fn execute_ordered_batch(
     // Block start: advance the clock to the block's timestamp and close every deal whose
     // deadline has passed, before any of this block's txs run. The addresses it paid
     // must be in the post-images or the durable store would miss the refunds.
-    let swept = working.begin_block(batch.timestamp)?;
+    let seed = crate::modules::escrow::verdict::block_entropy(
+        batch.timestamp,
+        batch.transactions.iter().map(|t| t.hash.as_str()),
+    );
+    let swept = working.begin_block_seeded(batch.timestamp, seed)?;
     let mut receipts: Vec<TxReceipt> = Vec::with_capacity(batch.transactions.len());
     receipts.resize(
         batch.transactions.len(),

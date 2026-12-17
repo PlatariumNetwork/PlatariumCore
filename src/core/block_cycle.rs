@@ -188,7 +188,16 @@ pub fn block_cycle_json(params: &Value) -> Result<String> {
     if apply_txs {
         // Block start: the block timestamp is the deal clock; deals past their deadline
         // close before this block's txs.
-        crate::core::state_file::state_begin_block_json(path, timestamp.max(0) as u64)?;
+        let hashes: Vec<String> = valid_tx_jsons
+            .iter()
+            .filter_map(|j| serde_json::from_str::<Value>(j).ok())
+            .filter_map(|v| v.get("hash").and_then(|h| h.as_str()).map(str::to_string))
+            .collect();
+        let seed = crate::modules::escrow::verdict::block_entropy(
+            timestamp.max(0) as u64,
+            hashes.iter().map(String::as_str),
+        );
+        crate::core::state_file::state_begin_block_seeded_json(path, timestamp.max(0) as u64, seed)?;
         for tx_json in &valid_tx_jsons {
             let out = state_apply_tx_json(path, tx_json)?;
             let v: Value = serde_json::from_str(&out)

@@ -162,6 +162,10 @@ pub struct Escrow {
     /// Five volunteers seated for an appeal (signed-verdict deals).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub appeal_panel: Vec<String>,
+    /// Votes volunteers cast on chain, as `vote:<stage>:<address>:<verdict>:<signature>`.
+    /// A panel member with no entry for a stage was silent in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub casts: Vec<String>,
 }
 
 fn is_zero(v: &u64) -> bool {

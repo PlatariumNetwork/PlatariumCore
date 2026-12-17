@@ -99,6 +99,10 @@ pub const DEAL_MIN_AMOUNT_UPLP: u128 = MICRO_PLP_PER_PLP;
 /// (`panel-no-result`) and, on the second panel, close the deal as unresolved.
 pub const DEAL_VOTE_WINDOW: u64 = 3 * DEAL_DAY;
 
+/// Open deals one creator may have at a time. A closed deal stays in state for good, so
+/// this is what stops one wallet from filling it with deals that never close.
+pub const DEAL_MAX_OPEN_PER_CREATOR: usize = 100;
+
 // --- Volunteer roster ----------------------------------------------------------------
 
 /// A volunteer is a wallet with a locked bond, recorded as an escrow with this purpose.
@@ -106,6 +110,13 @@ pub const PURPOSE_VOLUNTEER: &str = "volunteer";
 /// Bond a volunteer locks to sit on panels: 100 PLP. Returned on `unbond` when the
 /// volunteer is not seated on an open deal.
 pub const VOLUNTEER_BOND_UPLP: u128 = 100 * MICRO_PLP_PER_PLP;
+/// A silent panel member loses this much of the bond to the treasury: 10 PLP.
+pub const VOLUNTEER_SLASH_UPLP: u128 = 10 * MICRO_PLP_PER_PLP;
+/// A bond that has been cut below this no longer seats its owner: 50 PLP.
+pub const VOLUNTEER_MIN_BOND_UPLP: u128 = 50 * MICRO_PLP_PER_PLP;
+/// A bond counts for panels only after it has stood this long, so nobody can bond a crowd
+/// of wallets right before a case and have them drawn.
+pub const VOLUNTEER_MATURITY: u64 = 7 * DEAL_DAY;
 /// Escrow id of a bond is `volunteer-bond:<address>:<suffix>`, so one address cannot
 /// register another address's bond.
 pub const VOLUNTEER_BOND_PREFIX: &str = "volunteer-bond:";

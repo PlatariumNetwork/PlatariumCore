@@ -109,7 +109,19 @@ pub fn conflict_touch_set_with_state(tx: &Transaction, state: Option<&State>) ->
         // differ from the sequential one.
         let key = tx.settle_outcome_key.as_deref().unwrap_or("");
         let touches_roster = tx.purpose.as_deref() == Some("volunteer")
-            || matches!(key, "complaint" | "appeal" | "seat-second-panel" | "unbond")
+            || matches!(
+                key,
+                "complaint"
+                    | "appeal"
+                    | "seat-second-panel"
+                    | "unbond"
+                    | "panel-no-result"
+                    | "dispute-fulfilled"
+                    | "dispute-not-fulfilled"
+                    | "appeal-fulfilled"
+                    | "appeal-not-fulfilled"
+                    | "dispute-unresolved"
+            )
             || state
                 .zip(tx.escrow_id())
                 .and_then(|(st, id)| st.get_escrow(id))

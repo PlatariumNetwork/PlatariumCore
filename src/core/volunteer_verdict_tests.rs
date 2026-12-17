@@ -16,7 +16,7 @@ use crate::modules::escrow::verdict::test_support::Volunteer;
 use crate::modules::escrow::verdict::{SignedVote, Stage, Verdict};
 use crate::modules::escrow::{
     Escrow, DEAL_DISPUTE_TTL, DEAL_PEACEFUL_HOLD, DEAL_VOTE_WINDOW, PURPOSE_VOLUNTEER,
-    VOLUNTEER_BOND_UPLP,
+    VOLUNTEER_BOND_UPLP, VOLUNTEER_MATURITY, VOLUNTEER_MIN_BOND_UPLP, VOLUNTEER_SLASH_UPLP,
 };
 use std::collections::HashSet;
 
@@ -78,6 +78,7 @@ fn bond(state: &State, addr: &str, suffix: u32) -> Res {
 }
 
 fn unbond(state: &State, addr: &str, suffix: u32) -> Res {
+    let id = format!("volunteer-bond:{addr}:{suffix}");
     let b = AddressBindings {
         sender: String::new(),
         receiver: addr.to_string(),
@@ -87,16 +88,9 @@ fn unbond(state: &State, addr: &str, suffix: u32) -> Res {
         volunteer_majority: Vec::new(),
         terms: Vec::new(),
     };
-    state.escrow_settle(
-        &addr.to_string(),
-        &format!("volunteer-bond:{addr}:{suffix}"),
-        VOLUNTEER_BOND_UPLP,
-        0,
-        "unbond",
-        b,
-        "unbond",
-        None,
-    )
+    // A bond may have been cut by slashing, so the tx names what is left in it.
+    let left = state.get_escrow(&id).map(|e| e.amount).unwrap_or(VOLUNTEER_BOND_UPLP);
+    state.escrow_settle(&addr.to_string(), &id, left, 0, "unbond", b, "unbond", None)
 }
 
 fn tx(from: &str, kind: &str, id: &str, key: Option<&str>, writes: Vec<String>, state: &State) -> Transaction {
@@ -132,7 +126,21 @@ fn lock_deal(state: &State, id: &str) {
     ExecutionLogic::apply_transaction_effects(state, &t).unwrap();
 }
 
-fn settle(state: &State, from: &str, id: &str, key: &str, mut writes: Vec<String>) -> Res {
+/// One volunteer casts their vote on chain, in their own tx.
+fn cast(state: &State, voter: &str, id: &str, write: &str) -> Res {
+    let t = tx(voter, "escrow_settle", id, Some("cast"), vec![write.to_string()], state);
+    ExecutionLogic::apply_transaction_effects(state, &t)
+}
+
+/// A settle as a party sends it. Votes in `writes` are first cast by their own volunteers,
+/// the way they would be on the network; the first cast that Core refuses ends the call.
+fn settle(state: &State, from: &str, id: &str, key: &str, writes: Vec<String>) -> Res {
+    let (vote_writes, mut writes): (Vec<String>, Vec<String>) =
+        writes.into_iter().partition(|w| w.starts_with("vote:"));
+    for w in &vote_writes {
+        let voter = w.split(':').nth(2).unwrap().to_string();
+        cast(state, &voter, id, w)?;
+    }
     writes.extend(terms_write());
     let t = tx(from, "escrow_settle", id, Some(key), writes, state);
     ExecutionLogic::apply_transaction_effects(state, &t)
@@ -630,7 +638,11 @@ fn a_seated_volunteer_cannot_unbond_until_the_deal_closes() {
 
     at(&state, T0 + DEAL_DISPUTE_TTL + 1); // the deal closes on its own
     unbond(&state, &seated, 1).unwrap();
-    assert_eq!(bal(&state, &seated), VOLUNTEER_BOND_UPLP);
+    assert_eq!(
+        bal(&state, &seated),
+        VOLUNTEER_BOND_UPLP - VOLUNTEER_SLASH_UPLP,
+        "the panel never voted, so the seated volunteer got back a bond cut by one slash"
+    );
 }
 
 // --- Compatibility ---------------------------------------------------------------------
@@ -680,7 +692,266 @@ fn the_new_fields_stay_out_of_older_records() {
         )
         .unwrap();
     let json = serde_json::to_string(&escrow(&state, "plain")).unwrap();
-    for key in ["signed_verdicts", "panel_deadline", "appeal_panel"] {
+    for key in ["signed_verdicts", "panel_deadline", "appeal_panel", "casts"] {
         assert!(!json.contains(key), "{key} must not change the encoding of older deals");
     }
+}
+
+// --- Casting votes on chain -------------------------------------------------------------
+
+fn cast_vote(state: &State, vs: &[Volunteer], id: &str, who: &str, stage: Stage, verdict: Verdict) -> Res {
+    let terms_hash = escrow(state, id).terms_hash;
+    let w = find(vs, who).vote(id, &terms_hash, stage, verdict).to_write();
+    cast(state, who, id, &w)
+}
+
+#[test]
+fn only_a_seated_volunteer_can_cast_their_own_vote_once_inside_the_window() {
+    let (state, vs) = disputed(8);
+    let p = panel(&state, "d1", Stage::First);
+    let outsider = vs.iter().map(|v| v.address.clone()).find(|a| !p.contains(a)).unwrap();
+    let terms_hash = escrow(&state, "d1").terms_hash;
+
+    // Not seated.
+    assert!(cast_vote(&state, &vs, "d1", &outsider, Stage::First, Verdict::Fulfilled).is_err());
+    // Wrong stage.
+    assert!(cast_vote(&state, &vs, "d1", &p[0], Stage::Second, Verdict::Fulfilled).is_err());
+    // A vote signed by one volunteer, sent by another.
+    let theirs = find(&vs, &p[1]).vote("d1", &terms_hash, Stage::First, Verdict::Fulfilled).to_write();
+    assert!(cast(&state, &p[0], "d1", &theirs).is_err());
+    // A party cannot cast for anyone, nor a vote signed for another deal.
+    assert!(cast(&state, "creator", "d1", &theirs).is_err());
+    let other_deal = find(&vs, &p[0]).vote("d2", &terms_hash, Stage::First, Verdict::Fulfilled).to_write();
+    assert!(cast(&state, &p[0], "d1", &other_deal).is_err(), "signature covers the deal id");
+    // Two votes in one tx, or none.
+    let a = find(&vs, &p[0]).vote("d1", &terms_hash, Stage::First, Verdict::Fulfilled).to_write();
+    let b = find(&vs, &p[0]).vote("d1", &terms_hash, Stage::First, Verdict::NotFulfilled).to_write();
+    let t = tx(&p[0], "escrow_settle", "d1", Some("cast"), vec![a.clone(), b], &state);
+    assert!(ExecutionLogic::apply_transaction_effects(&state, &t).is_err());
+    let t = tx(&p[0], "escrow_settle", "d1", Some("cast"), vec![], &state);
+    assert!(ExecutionLogic::apply_transaction_effects(&state, &t).is_err());
+    assert!(escrow(&state, "d1").casts.is_empty(), "nothing was recorded by the refused casts");
+
+    cast_vote(&state, &vs, "d1", &p[0], Stage::First, Verdict::Fulfilled).unwrap();
+    assert_eq!(escrow(&state, "d1").casts.len(), 1);
+    assert!(
+        cast_vote(&state, &vs, "d1", &p[0], Stage::First, Verdict::NotFulfilled).is_err(),
+        "a vote cannot be changed"
+    );
+
+    // The deadline itself is inside the window; one second later it is closed.
+    at(&state, T0 + DEAL_VOTE_WINDOW);
+    cast_vote(&state, &vs, "d1", &p[1], Stage::First, Verdict::Fulfilled).unwrap();
+    at(&state, T0 + DEAL_VOTE_WINDOW + 1);
+    assert!(cast_vote(&state, &vs, "d1", &p[2], Stage::First, Verdict::Fulfilled).is_err());
+}
+
+#[test]
+fn a_settle_cannot_carry_votes_of_its_own() {
+    let (state, vs) = disputed(8);
+    let p = panel(&state, "d1", Stage::First);
+    let terms_hash = escrow(&state, "d1").terms_hash;
+    for who in &p[..3] {
+        cast_vote(&state, &vs, "d1", who, Stage::First, Verdict::Fulfilled).unwrap();
+    }
+    let extra = find(&vs, &p[3]).vote("d1", &terms_hash, Stage::First, Verdict::Fulfilled).to_write();
+    // The party's tx goes in with an extra vote attached: refused. Without it, it decides.
+    let mut t = tx("creator", "escrow_settle", "d1", Some("dispute-fulfilled"), vec![extra], &state);
+    t.writes.extend(terms_write());
+    assert!(ExecutionLogic::apply_transaction_effects(&state, &t).is_err());
+    settle(&state, "creator", "d1", "dispute-fulfilled", vec![]).unwrap();
+    assert_eq!(escrow(&state, "d1").phase, "PendingVerdict");
+}
+
+// --- Silence costs something -------------------------------------------------------------
+
+fn treasury(state: &State) -> u128 {
+    bal(state, "treasury")
+}
+
+#[test]
+fn volunteers_who_stay_silent_through_the_window_lose_part_of_their_bond() {
+    let (state, vs) = disputed(8);
+    let p = panel(&state, "d1", Stage::First);
+    // Three vote, one votes the other way, one stays silent. The dissenter is not punished.
+    for who in &p[..3] {
+        cast_vote(&state, &vs, "d1", who, Stage::First, Verdict::Fulfilled).unwrap();
+    }
+    cast_vote(&state, &vs, "d1", &p[3], Stage::First, Verdict::NotFulfilled).unwrap();
+    let bond_of = |a: &str| escrow(&state, &format!("volunteer-bond:{a}:1")).amount;
+
+    at(&state, T0 + DEAL_VOTE_WINDOW + 10);
+    settle(&state, "creator", "d1", "dispute-fulfilled", vec![]).unwrap();
+    for who in &p[..4] {
+        assert_eq!(bond_of(who), VOLUNTEER_BOND_UPLP, "{who} spoke and keeps the whole bond");
+    }
+    assert_eq!(bond_of(&p[4]), VOLUNTEER_BOND_UPLP - VOLUNTEER_SLASH_UPLP);
+    assert_eq!(treasury(&state), VOLUNTEER_SLASH_UPLP);
+}
+
+#[test]
+fn nothing_is_cut_when_the_case_closes_inside_the_window() {
+    let (state, vs) = disputed(8);
+    let p = panel(&state, "d1", Stage::First);
+    for who in &p[..3] {
+        cast_vote(&state, &vs, "d1", who, Stage::First, Verdict::Fulfilled).unwrap();
+    }
+    at(&state, T0 + 100);
+    settle(&state, "creator", "d1", "dispute-fulfilled", vec![]).unwrap();
+    assert_eq!(treasury(&state), 0, "the other two were still free to vote");
+    for who in &p {
+        assert_eq!(escrow(&state, &format!("volunteer-bond:{who}:1")).amount, VOLUNTEER_BOND_UPLP);
+    }
+}
+
+#[test]
+fn a_silent_panel_cannot_be_declared_while_a_verdict_is_on_chain() {
+    let (state, vs) = disputed(8);
+    let p = panel(&state, "d1", Stage::First);
+    for who in &p[..3] {
+        cast_vote(&state, &vs, "d1", who, Stage::First, Verdict::NotFulfilled).unwrap();
+    }
+    at(&state, T0 + DEAL_VOTE_WINDOW + 1);
+    // A party who dislikes the result cannot redraw the panel to escape it.
+    assert!(settle(&state, "creator", "d1", "panel-no-result", vec![]).is_err());
+    assert!(!escrow(&state, "d1").panel_no_result);
+    assert_eq!(treasury(&state), 0);
+    // The result stands and either side can carry it.
+    settle(&state, "beneficiary", "d1", "dispute-not-fulfilled", vec![]).unwrap();
+}
+
+#[test]
+fn a_panel_that_fell_short_is_declared_silent_and_only_the_absent_pay() {
+    let (state, vs) = disputed(12);
+    let p = panel(&state, "d1", Stage::First);
+    // Two matching votes are not a verdict.
+    cast_vote(&state, &vs, "d1", &p[0], Stage::First, Verdict::Fulfilled).unwrap();
+    cast_vote(&state, &vs, "d1", &p[1], Stage::First, Verdict::Fulfilled).unwrap();
+    at(&state, T0 + DEAL_VOTE_WINDOW + 1);
+    settle(&state, "creator", "d1", "panel-no-result", vec![]).unwrap();
+
+    assert_eq!(treasury(&state), VOLUNTEER_SLASH_UPLP * 3);
+    for who in &p[..2] {
+        assert_eq!(escrow(&state, &format!("volunteer-bond:{who}:1")).amount, VOLUNTEER_BOND_UPLP);
+    }
+    for who in &p[2..] {
+        assert_eq!(
+            escrow(&state, &format!("volunteer-bond:{who}:1")).amount,
+            VOLUNTEER_BOND_UPLP - VOLUNTEER_SLASH_UPLP
+        );
+    }
+}
+
+#[test]
+fn a_stalled_dispute_closed_by_the_protocol_also_cuts_the_silent_panel() {
+    let (state, vs) = disputed(8);
+    let p = panel(&state, "d1", Stage::First);
+    cast_vote(&state, &vs, "d1", &p[0], Stage::First, Verdict::Fulfilled).unwrap();
+    at(&state, T0 + DEAL_DISPUTE_TTL + 1);
+    assert_eq!(escrow(&state, "d1").status, EscrowStatus::Refunded);
+    assert_eq!(treasury(&state), VOLUNTEER_SLASH_UPLP * 4);
+    assert_eq!(escrow(&state, &format!("volunteer-bond:{}:1", p[0])).amount, VOLUNTEER_BOND_UPLP);
+}
+
+#[test]
+fn a_bond_cut_below_the_minimum_stops_seating_its_owner() {
+    let state = State::new();
+    state.set_balance(&"creator".to_string(), START * 20);
+    let vs = vols(5);
+    bond_all(&state, &vs);
+    let mut t = T0;
+    let rounds = ((VOLUNTEER_BOND_UPLP - VOLUNTEER_MIN_BOND_UPLP) / VOLUNTEER_SLASH_UPLP) as usize + 1;
+    for i in 0..rounds {
+        let id = format!("d{i}");
+        at(&state, t);
+        assert_eq!(state.volunteer_roster().len(), 5, "round {i}: still seated");
+        lock_deal(&state, &id);
+        settle(&state, "beneficiary", &id, "complaint", vec![]).unwrap();
+        t += DEAL_VOTE_WINDOW + 1;
+        at(&state, t);
+        settle(&state, "creator", &id, "panel-no-result", vec![]).unwrap();
+        t += DAY;
+        // Close the deal so its panel is free again.
+        at(&state, t + DEAL_DISPUTE_TTL);
+        t += DEAL_DISPUTE_TTL;
+    }
+    let left = escrow(&state, &format!("volunteer-bond:{}:1", vs[0].address)).amount;
+    assert!(left < VOLUNTEER_MIN_BOND_UPLP);
+    assert!(state.volunteer_roster().is_empty(), "five cuts too many: nobody is seated");
+    // The owner can still take what is left and start over.
+    unbond(&state, &vs[0].address, 1).unwrap();
+    assert_eq!(bal(&state, &vs[0].address), left);
+}
+
+// --- Sybils and grinding --------------------------------------------------------------------
+
+#[test]
+fn a_bond_seats_its_owner_only_after_it_has_matured() {
+    let state = State::new();
+    state.set_balance(&"creator".to_string(), START);
+    let vs = vols(5);
+    at(&state, T0);
+    for v in &vs {
+        state.set_balance(&v.address, VOLUNTEER_BOND_UPLP);
+        bond(&state, &v.address, 1).unwrap();
+    }
+    lock_deal(&state, "d1");
+    assert!(state.volunteer_roster().is_empty(), "bonded a moment ago");
+    assert!(settle(&state, "beneficiary", "d1", "complaint", vec![]).is_err());
+
+    at(&state, T0 + VOLUNTEER_MATURITY - 1);
+    assert!(state.volunteer_roster().is_empty());
+    at(&state, T0 + VOLUNTEER_MATURITY);
+    assert_eq!(state.volunteer_roster().len(), 5);
+    settle(&state, "beneficiary", "d1", "complaint", vec![]).unwrap();
+}
+
+#[test]
+fn the_block_a_complaint_lands_in_changes_the_panel() {
+    let draw = |seed: [u8; 32]| {
+        let state = State::new();
+        state.set_balance(&"creator".to_string(), START);
+        bond_all(&state, &vols(30));
+        at(&state, T0);
+        state.set_block_seed(seed);
+        lock_deal(&state, "d1");
+        settle(&state, "beneficiary", "d1", "complaint", vec![]).unwrap();
+        panel(&state, "d1", Stage::First)
+    };
+    let a = draw([1u8; 32]);
+    assert_eq!(a, draw([1u8; 32]), "same block, same panel on every node");
+    let differs = (2u8..12).any(|n| draw([n; 32]) != a);
+    assert!(differs, "a different block must be able to draw different judges");
+}
+
+#[test]
+fn the_block_entropy_survives_a_state_file_round_trip() {
+    use crate::core::state_file::{load_state_file, save_state_file, state_begin_block_seeded_json};
+    let dir = std::env::temp_dir().join(format!("plat-seed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.json");
+    save_state_file(&path, &State::new()).unwrap();
+    state_begin_block_seeded_json(&path, 5_000, [7u8; 32]).unwrap();
+    let loaded = load_state_file(&path).unwrap();
+    assert_eq!(loaded.block_seed(), [7u8; 32]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_wallet_cannot_hold_more_than_the_cap_of_open_deals() {
+    use crate::modules::escrow::DEAL_MAX_OPEN_PER_CREATOR;
+    let state = State::new();
+    state.set_balance(&"creator".to_string(), START * (DEAL_MAX_OPEN_PER_CREATOR as u128 + 5));
+    at(&state, T0);
+    for i in 0..DEAL_MAX_OPEN_PER_CREATOR {
+        lock_deal(&state, &format!("c{i}"));
+    }
+    let t = tx("creator", "escrow_lock", "one-too-many", None, terms_write(), &state);
+    assert!(ExecutionLogic::apply_transaction_effects(&state, &t).is_err());
+    // Another wallet is unaffected, and a closed deal frees a slot.
+    state.set_balance(&"other".to_string(), START);
+    let t = tx("other", "escrow_lock", "theirs", None, terms_write(), &state);
+    ExecutionLogic::apply_transaction_effects(&state, &t).unwrap();
+    at(&state, T0 + crate::modules::escrow::DEAL_DEFAULT_TTL + 1);
+    lock_deal(&state, "after-expiry");
 }

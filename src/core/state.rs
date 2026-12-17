@@ -20,12 +20,15 @@ use crate::modules::escrow::conditions::{
     conditions_hash, lock_ttl, split_beneficiary_credit, validate_for_deal, Condition,
 };
 use crate::modules::escrow::deal::{
-    DEAL_APPEAL_TTL, DEAL_DEFAULT_TTL, DEAL_DISPUTE_TTL, DEAL_MAX_CLOCK_STEP, DEAL_MIN_AMOUNT_UPLP,
+    DEAL_APPEAL_TTL, DEAL_DEFAULT_TTL, DEAL_MAX_OPEN_PER_CREATOR, DEAL_DISPUTE_TTL, DEAL_MAX_CLOCK_STEP, DEAL_MIN_AMOUNT_UPLP,
     deal_fee_uplp, deal_rules, hash_deal_terms, split_volunteer_premium, DEAL_PEACEFUL_HOLD,
     volunteer_bond_id_ok, volunteer_rules, DEAL_VOTE_WINDOW, PANEL_GENERATION_FIRST,
     PANEL_GENERATION_SECOND, PANEL_INSTANCE_FIRST, PURPOSE_VOLUNTEER, VOLUNTEER_BOND_UPLP,
+    VOLUNTEER_MATURITY, VOLUNTEER_MIN_BOND_UPLP, VOLUNTEER_SLASH_UPLP,
 };
-use crate::modules::escrow::verdict::{panel_seed, seat_panel, tally, SignedVote, Stage, Verdict};
+use crate::modules::escrow::verdict::{
+    panel_seed, parse_votes, seat_panel, tally, SignedVote, Stage, Verdict,
+};
 use crate::modules::escrow::rules::{apply_rules, AddressBindings};
 use crate::modules::escrow::types::{
     Escrow, EscrowError, EscrowStatus, NODE_ROLE, RECEIVER_ROLE, SENDER_ROLE, TX_KIND_ESCROW_CANCEL,
@@ -243,6 +246,9 @@ pub struct State {
     contact_escrows: RwLock<Arc<HashMap<String, Escrow>>>,
     /// Protocol time for deal timeout. Tests and block apply set this; 0 means unset.
     logical_time: AtomicU64,
+    /// Entropy of the block being executed, from its timestamp and tx list. Panels mix it in
+    /// so a complainant cannot grind a tx hash against a roster it can already see.
+    block_seed: RwLock<[u8; 32]>,
 }
 
 impl State {
@@ -253,7 +259,16 @@ impl State {
             nonces: RwLock::new(Arc::new(HashMap::new())),
             contact_escrows: RwLock::new(Arc::new(HashMap::new())),
             logical_time: AtomicU64::new(0),
+            block_seed: RwLock::new([0u8; 32]),
         }
+    }
+
+    pub fn set_block_seed(&self, seed: [u8; 32]) {
+        *self.block_seed.write().unwrap() = seed;
+    }
+
+    pub fn block_seed(&self) -> [u8; 32] {
+        *self.block_seed.read().unwrap()
     }
 
     pub fn set_logical_time(&self, now: u64) {
@@ -625,6 +640,7 @@ impl State {
             signed_verdicts: false,
             panel_deadline: 0,
             appeal_panel: Vec::new(),
+            casts: Vec::new(),
         });
     }
 
@@ -829,7 +845,7 @@ impl State {
         }
         let is_deal = purpose == PURPOSE_DEAL;
         let now = self.logical_time();
-        let created_at = if is_deal && created_at == 0 { now } else { created_at };
+        let created_at = if (is_deal || purpose == PURPOSE_VOLUNTEER) && created_at == 0 { now } else { created_at };
         let lock_deadline = if is_deal { now.saturating_add(lock_ttl(&conditions)) } else { 0 };
         let (rules, peaceful_fee, reserved_fee) = if is_deal {
             if amount < DEAL_MIN_AMOUNT_UPLP {
@@ -930,6 +946,25 @@ impl State {
         if ce.contains_key(escrow_id) {
             return Err(StateError::Escrow(EscrowError::AlreadyExists.to_string()).into());
         }
+        if is_deal
+            && ce
+                .values()
+                .filter(|e| {
+                    e.purpose == PURPOSE_DEAL
+                        && e.status == EscrowStatus::Locked
+                        && &e.creator == creator
+                })
+                .count()
+                >= DEAL_MAX_OPEN_PER_CREATOR
+        {
+            return Err(StateError::Escrow(
+                EscrowError::InvalidRules(format!(
+                    "at most {DEAL_MAX_OPEN_PER_CREATOR} open deals per address"
+                ))
+                .to_string(),
+            )
+            .into());
+        }
         if purpose == PURPOSE_VOLUNTEER
             && ce.values().any(|e| {
                 e.purpose == PURPOSE_VOLUNTEER
@@ -1000,6 +1035,7 @@ impl State {
                 signed_verdicts: false,
                 panel_deadline: 0,
                 appeal_panel: Vec::new(),
+                casts: Vec::new(),
             },
         );
         Ok(())
@@ -1007,13 +1043,21 @@ impl State {
 
     /// Volunteers with a locked bond, sorted. Panels are drawn from this set.
     pub fn volunteer_roster(&self) -> Vec<String> {
-        Self::roster_of(&self.contact_escrows.read().unwrap())
+        Self::roster_of(&self.contact_escrows.read().unwrap(), self.logical_time())
     }
 
-    fn roster_of(ce: &HashMap<String, Escrow>) -> Vec<String> {
+    /// A bond seats its owner when it is live, still worth at least the minimum after any
+    /// cuts, and has stood for `VOLUNTEER_MATURITY`. With no clock (`now == 0`) age is not
+    /// judged.
+    fn roster_of(ce: &HashMap<String, Escrow>, now: u64) -> Vec<String> {
         let set: std::collections::BTreeSet<String> = ce
             .values()
-            .filter(|e| e.purpose == PURPOSE_VOLUNTEER && e.status == EscrowStatus::Locked)
+            .filter(|e| {
+                e.purpose == PURPOSE_VOLUNTEER
+                    && e.status == EscrowStatus::Locked
+                    && e.amount >= VOLUNTEER_MIN_BOND_UPLP
+                    && (now == 0 || now >= e.created_at.saturating_add(VOLUNTEER_MATURITY))
+            })
             .map(|e| e.creator.clone())
             .collect();
         set.into_iter().collect()
@@ -1058,6 +1102,7 @@ impl State {
         roster: &[String],
         stage: Stage,
         seating_tx: &str,
+        block_seed: &[u8; 32],
     ) -> Result<Vec<String>> {
         let eligible: Vec<String> = roster
             .iter()
@@ -1071,13 +1116,121 @@ impl State {
             })
             .cloned()
             .collect();
-        let seed = panel_seed(&stored.escrow_id, &stored.terms_hash, stage, seating_tx);
+        let seed = panel_seed(&stored.escrow_id, &stored.terms_hash, stage, seating_tx, block_seed);
         seat_panel(&seed, &eligible).ok_or_else(|| {
             StateError::Escrow(
                 EscrowError::InvalidRules("five volunteers cannot be seated".into()).to_string(),
             )
             .into()
         })
+    }
+
+    /// The panel that is waiting for votes right now, and its stage. Mirrors what the
+    /// verdict branches of a settle accept.
+    pub fn active_panel(e: &Escrow) -> Option<(Stage, Vec<String>)> {
+        if !e.signed_verdicts || e.status != EscrowStatus::Locked || !e.settle_tx_hash.is_empty() {
+            return None;
+        }
+        if e.appealed {
+            return if !e.appeal_panel.is_empty() && e.appeal_majority.is_empty() {
+                Some((Stage::Appeal, e.appeal_panel.clone()))
+            } else {
+                None
+            };
+        }
+        if !e.complained || !e.pending_outcome.is_empty() || e.panel_no_result {
+            return None;
+        }
+        if !e.second_panel.is_empty() {
+            Some((Stage::Second, e.second_panel.clone()))
+        } else if !e.first_panel.is_empty() {
+            Some((Stage::First, e.first_panel.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// A panel member's own vote, recorded on chain. Only the volunteer's own tx can do it,
+    /// only inside the window, once per stage. Recording is what makes silence provable.
+    fn record_cast(
+        stored: &mut Escrow,
+        settler: &Address,
+        votes: &[SignedVote],
+        now: u64,
+    ) -> Result<()> {
+        let bad = |m: &str| -> PlatariumError {
+            StateError::Escrow(EscrowError::InvalidRules(m.into()).to_string()).into()
+        };
+        let (stage, panel) =
+            Self::active_panel(stored).ok_or_else(|| bad("no panel is waiting for votes"))?;
+        let [vote] = votes else {
+            return Err(bad("a cast carries exactly one vote"));
+        };
+        if &vote.volunteer != settler {
+            return Err(bad("a volunteer casts only their own vote"));
+        }
+        if vote.stage != stage {
+            return Err(bad("this vote is for another stage"));
+        }
+        if !panel.iter().any(|k| k == settler) {
+            return Err(bad("not seated on this panel"));
+        }
+        if now > 0 && stored.panel_deadline > 0 && now > stored.panel_deadline {
+            return Err(bad("the voting window is closed"));
+        }
+        if Self::stored_votes(stored, stage)?.iter().any(|v| &v.volunteer == settler) {
+            return Err(bad("already voted"));
+        }
+        if !vote.verify(&stored.escrow_id, &stored.terms_hash) {
+            return Err(bad("bad vote signature"));
+        }
+        stored.casts.push(vote.to_write());
+        Ok(())
+    }
+
+    /// Votes already on chain for one stage.
+    fn stored_votes(stored: &Escrow, stage: Stage) -> Result<Vec<SignedVote>> {
+        let all = parse_votes(stored.casts.iter())
+            .map_err(|e| StateError::Escrow(EscrowError::InvalidRules(e.to_string()).to_string()))?;
+        Ok(all.into_iter().filter(|v| v.stage == stage).collect())
+    }
+
+    /// Panel members who cast nothing in `stage`, once its window is over.
+    fn silent_members(stored: &Escrow, stage: Stage, panel: &[String], now: u64) -> Vec<String> {
+        if now == 0 || stored.panel_deadline == 0 || now <= stored.panel_deadline {
+            return Vec::new();
+        }
+        let voted: std::collections::BTreeSet<String> = Self::stored_votes(stored, stage)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| v.volunteer)
+            .collect();
+        panel.iter().filter(|k| !voted.contains(*k)).cloned().collect()
+    }
+
+    /// Each silent volunteer forfeits `VOLUNTEER_SLASH_UPLP` of their bond to the treasury.
+    /// A bond cut below the minimum stops seating its owner.
+    fn slash_bonds(ab: &mut HashMap<(Address, String), u128>, ce: &mut HashMap<String, Escrow>, silent: &[String]) {
+        if silent.is_empty() {
+            return;
+        }
+        let mut ids: Vec<String> = ce
+            .iter()
+            .filter(|(_, e)| {
+                e.purpose == PURPOSE_VOLUNTEER
+                    && e.status == EscrowStatus::Locked
+                    && silent.contains(&e.creator)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        for id in ids {
+            if let Some(e) = ce.get_mut(&id) {
+                let cut = VOLUNTEER_SLASH_UPLP.min(e.amount);
+                e.amount -= cut;
+                Self::credit_plp(ab, TREASURY_ADDRESS, cut);
+            }
+        }
     }
 
     /// Check the votes of a settle against the panel for `stage`; the outcome must be the
@@ -1529,6 +1682,34 @@ impl State {
             .into());
         }
 
+        if entry.signed_verdicts && auth_key != "cast" && !votes.is_empty() {
+            return Err(StateError::Escrow(
+                EscrowError::InvalidRules(
+                    "votes are cast by the volunteers in their own txs".into(),
+                )
+                .to_string(),
+            )
+            .into());
+        }
+        if auth_key == "cast" {
+            if !entry.signed_verdicts {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules("this deal takes no on-chain votes".into())
+                        .to_string(),
+                )
+                .into());
+            }
+            let now = self.logical_time();
+            let stored = ce
+                .get_mut(escrow_id)
+                .ok_or_else(|| StateError::Escrow(EscrowError::NotFound.to_string()))?;
+            Self::record_cast(stored, settler, votes, now)?;
+            Self::debit_for_escrow_lock_in_maps(
+                ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
+            )?;
+            return Ok(());
+        }
+
         let party = Self::deal_party(entry, settler);
         match auth_key {
             "timeout" => {
@@ -1558,7 +1739,7 @@ impl State {
         let signed = entry.signed_verdicts;
         let roster: Vec<String> =
             if signed && matches!(auth_key, "complaint" | "seat-second-panel" | "appeal") {
-                Self::roster_of(ce)
+                Self::roster_of(ce, self.logical_time())
             } else {
                 Vec::new()
             };
@@ -1567,6 +1748,7 @@ impl State {
             .ok_or_else(|| StateError::Escrow(EscrowError::NotFound.to_string()))?;
         let now = self.logical_time();
         let from_creator = settler == &stored.creator;
+        let mut late_silent: Vec<String> = Vec::new();
 
         if matches!(auth_key, "complaint" | "appeal") && !Self::terms_match(stored, &bound.terms) {
             return Err(StateError::Escrow(
@@ -1603,7 +1785,7 @@ impl State {
             }
             if signed {
                 // The panel is drawn now, from the roster as it stands in this block.
-                let panel = Self::seat_signed_panel(stored, &roster, Stage::First, settle_tx_hash)?;
+                let panel = Self::seat_signed_panel(stored, &roster, Stage::First, settle_tx_hash, &self.block_seed())?;
                 stored.first_panel = panel;
                 stored.panel_instance = PANEL_INSTANCE_FIRST;
                 stored.panel_generation = PANEL_GENERATION_FIRST;
@@ -1678,7 +1860,7 @@ impl State {
                 .into());
             }
             let appeal_panel = if signed {
-                Some(Self::seat_signed_panel(stored, &roster, Stage::Appeal, settle_tx_hash)?)
+                Some(Self::seat_signed_panel(stored, &roster, Stage::Appeal, settle_tx_hash, &self.block_seed())?)
             } else {
                 None
             };
@@ -1703,8 +1885,10 @@ impl State {
         }
 
         if auth_key == "panel-no-result" {
+            let mut silent: Vec<String> = Vec::new();
             if signed {
-                // A panel is silent only after it had its window, and only if no verdict is on file.
+                // A panel is silent only after it had its window, and only if the votes on
+                // chain do not already decide the case.
                 let waiting = stored.complained
                     && stored.pending_outcome.is_empty()
                     && stored.panel_deadline > 0
@@ -1716,11 +1900,29 @@ impl State {
                     )
                     .into());
                 }
+                if let Some((stage, panel)) = Self::active_panel(stored) {
+                    let votes = Self::stored_votes(stored, stage)?;
+                    let decided = tally(&stored.escrow_id, &stored.terms_hash, stage, &panel, &votes)
+                        .map_err(|e| {
+                            StateError::Escrow(EscrowError::InvalidRules(e.to_string()).to_string())
+                        })?;
+                    if decided.is_some() {
+                        return Err(StateError::Escrow(
+                            EscrowError::InvalidRules(
+                                "the panel reached a verdict; settle with it".into(),
+                            )
+                            .to_string(),
+                        )
+                        .into());
+                    }
+                    silent = Self::silent_members(stored, stage, &panel, now);
+                }
             }
             stored.panel_no_result = true;
             Self::debit_for_escrow_lock_in_maps(
                 ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
             )?;
+            Self::slash_bonds(ab, ce, &silent);
             return Ok(());
         }
 
@@ -1732,7 +1934,7 @@ impl State {
                 .into());
             }
             if signed {
-                let panel = Self::seat_signed_panel(stored, &roster, Stage::Second, settle_tx_hash)?;
+                let panel = Self::seat_signed_panel(stored, &roster, Stage::Second, settle_tx_hash, &self.block_seed())?;
                 stored.second_panel = panel;
                 stored.panel_instance = PANEL_INSTANCE_FIRST;
                 stored.panel_generation = PANEL_GENERATION_SECOND;
@@ -1825,7 +2027,9 @@ impl State {
                     Verdict::NotFulfilled
                 };
                 let panel = stored.appeal_panel.clone();
-                let who = Self::quorum_for(stored, Stage::Appeal, &panel, votes, want)?;
+                let on_chain = Self::stored_votes(stored, Stage::Appeal)?;
+                let who = Self::quorum_for(stored, Stage::Appeal, &panel, &on_chain, want)?;
+                late_silent = Self::silent_members(stored, Stage::Appeal, &panel, now);
                 stored.appeal_majority = who;
             } else {
             let mut keys = bound.volunteer_majority.clone();
@@ -1867,12 +2071,15 @@ impl State {
                 } else {
                     Verdict::NotFulfilled
                 };
-                let who = Self::quorum_for(stored, stage, &panel, votes, want)?;
+                let on_chain = Self::stored_votes(stored, stage)?;
+                let who = Self::quorum_for(stored, stage, &panel, &on_chain, want)?;
+                let silent = Self::silent_members(stored, stage, &panel, now);
                 stored.volunteer_majority = who;
                 Self::open_window(stored, now, auth_key, "PendingVerdict");
                 Self::debit_for_escrow_lock_in_maps(
                     ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
                 )?;
+                Self::slash_bonds(ab, ce, &silent);
                 return Ok(());
             }
             if stored.pending_outcome.is_empty() {
@@ -1959,6 +2166,7 @@ impl State {
         } else {
             EscrowStatus::Released
         };
+        Self::slash_bonds(ab, ce, &late_silent);
         Ok(())
     }
 
@@ -1970,6 +2178,12 @@ impl State {
     /// The clock only moves forward, and by at most `DEAL_MAX_CLOCK_STEP` per block once
     /// it has a first value. Timestamp 0 carries no time: nothing happens.
     pub fn begin_block(&self, timestamp: u64) -> Result<Vec<String>> {
+        self.begin_block_seeded(timestamp, [0u8; 32])
+    }
+
+    /// [`begin_block`](Self::begin_block) with the block's entropy (see [`block_entropy`]).
+    pub fn begin_block_seeded(&self, timestamp: u64, seed: [u8; 32]) -> Result<Vec<String>> {
+        self.set_block_seed(seed);
         if timestamp == 0 {
             return Ok(Vec::new());
         }
@@ -2032,6 +2246,16 @@ impl State {
             }
 
             let snapshot = stored.clone();
+            let silent: Vec<String> = match Self::active_panel(&snapshot) {
+                Some((stage, panel))
+                    if now > stored.stall_deadline
+                        && (stored.appealed
+                            || (stored.pending_outcome.is_empty() && stored.complained)) =>
+                {
+                    Self::silent_members(&snapshot, stage, &panel, now)
+                }
+                _ => Vec::new(),
+            };
             let (pay, status): (String, EscrowStatus) = if stored.appealed {
                 if now <= stored.stall_deadline {
                     continue;
@@ -2073,6 +2297,7 @@ impl State {
             stored.phase = "Closed".into();
             stored.status = status;
             stored.closed_at = now;
+            Self::slash_bonds(ab, ce, &silent);
         }
         touched.sort();
         touched.dedup();

@@ -31,6 +31,9 @@ pub struct StateFileData {
     /// Consensus timestamp of the last block that started on this state (deal deadlines).
     #[serde(default)]
     pub logical_time: u64,
+    /// Entropy of the block that last started on this state (hex). Panels mix it in.
+    #[serde(default)]
+    pub block_seed: String,
 }
 
 impl StateFileData {
@@ -43,6 +46,7 @@ impl StateFileData {
             contact_escrows: Vec::new(),
             escrows_json: Vec::new(),
             logical_time: 0,
+            block_seed: String::new(),
         }
     }
 
@@ -97,6 +101,7 @@ impl StateFileData {
             contact_escrows,
             escrows_json,
             logical_time: state.logical_time(),
+            block_seed: hex::encode(state.block_seed()),
         }
     }
 
@@ -109,6 +114,11 @@ impl StateFileData {
         }
         let state = State::new();
         state.set_logical_time(self.logical_time);
+        if let Ok(bytes) = hex::decode(&self.block_seed) {
+            if let Ok(seed) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                state.set_block_seed(seed);
+            }
+        }
         for (addr, asset, bal_str) in self.asset_balances {
             let bal: u128 = bal_str
                 .parse()
@@ -293,8 +303,13 @@ pub fn state_validate_tx_json(path: &Path, tx_json: &str) -> Result<String> {
 
 /// Start a block on the state file: advance the clock and close due deals.
 pub fn state_begin_block_json(path: &Path, timestamp: u64) -> Result<String> {
+    state_begin_block_seeded_json(path, timestamp, [0u8; 32])
+}
+
+/// Like [`state_begin_block_json`], with the block's entropy.
+pub fn state_begin_block_seeded_json(path: &Path, timestamp: u64, seed: [u8; 32]) -> Result<String> {
     with_state_file_mut(path, |state| {
-        let touched = state.begin_block(timestamp)?;
+        let touched = state.begin_block_seeded(timestamp, seed)?;
         let root = state.create_snapshot().compute_state_root();
         Ok(serde_json::json!({
             "ok": true,
