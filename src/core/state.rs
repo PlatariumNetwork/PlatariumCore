@@ -1664,24 +1664,6 @@ impl State {
         if !entry.settle_tx_hash.is_empty() {
             return Err(StateError::Escrow(EscrowError::Replay.to_string()).into());
         }
-        if entry.amount != amount {
-            return Err(StateError::Escrow(
-                EscrowError::AmountMismatch {
-                    locked: entry.amount,
-                    got: amount,
-                }
-                .to_string(),
-            )
-            .into());
-        }
-        let bound = Self::bind_settle_addresses(entry, bindings)?;
-        if !entry.node.is_empty() && settler == &entry.node {
-            return Err(StateError::Escrow(
-                EscrowError::UnauthorizedSettler(auth_key.into()).to_string(),
-            )
-            .into());
-        }
-
         if entry.signed_verdicts && auth_key != "cast" && !votes.is_empty() {
             return Err(StateError::Escrow(
                 EscrowError::InvalidRules(
@@ -1708,6 +1690,25 @@ impl State {
                 ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
             )?;
             return Ok(());
+        }
+
+        // A cast is a volunteer's own vote: it names neither the amount nor the parties.
+        if entry.amount != amount {
+            return Err(StateError::Escrow(
+                EscrowError::AmountMismatch {
+                    locked: entry.amount,
+                    got: amount,
+                }
+                .to_string(),
+            )
+            .into());
+        }
+        let bound = Self::bind_settle_addresses(entry, bindings)?;
+        if !entry.node.is_empty() && settler == &entry.node {
+            return Err(StateError::Escrow(
+                EscrowError::UnauthorizedSettler(auth_key.into()).to_string(),
+            )
+            .into());
         }
 
         let party = Self::deal_party(entry, settler);

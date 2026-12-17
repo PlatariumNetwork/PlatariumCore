@@ -127,8 +127,15 @@ fn lock_deal(state: &State, id: &str) {
 }
 
 /// One volunteer casts their vote on chain, in their own tx.
+/// A volunteer knows the terms and nothing else about the deal, so a cast names no amount
+/// (1 μPLP only because a tx cannot carry zero) and no parties.
 fn cast(state: &State, voter: &str, id: &str, write: &str) -> Res {
-    let t = tx(voter, "escrow_settle", id, Some("cast"), vec![write.to_string()], state);
+    let mut t = tx(voter, "escrow_settle", id, Some("cast"), vec![write.to_string()], state);
+    t.amount = 1;
+    t.to = voter.to_string();
+    t.settle_payee = None;
+    t.settle_node = None;
+    t.hash = t.compute_hash().unwrap();
     ExecutionLogic::apply_transaction_effects(state, &t)
 }
 
