@@ -22,8 +22,10 @@ use crate::modules::escrow::conditions::{
 use crate::modules::escrow::deal::{
     DEAL_APPEAL_TTL, DEAL_DEFAULT_TTL, DEAL_DISPUTE_TTL, DEAL_MAX_CLOCK_STEP, DEAL_MIN_AMOUNT_UPLP,
     deal_fee_uplp, deal_rules, hash_deal_terms, split_volunteer_premium, DEAL_PEACEFUL_HOLD,
-    PANEL_GENERATION_FIRST, PANEL_GENERATION_SECOND, PANEL_INSTANCE_FIRST,
+    volunteer_bond_id_ok, volunteer_rules, DEAL_VOTE_WINDOW, PANEL_GENERATION_FIRST,
+    PANEL_GENERATION_SECOND, PANEL_INSTANCE_FIRST, PURPOSE_VOLUNTEER, VOLUNTEER_BOND_UPLP,
 };
+use crate::modules::escrow::verdict::{panel_seed, seat_panel, tally, SignedVote, Stage, Verdict};
 use crate::modules::escrow::rules::{apply_rules, AddressBindings};
 use crate::modules::escrow::types::{
     Escrow, EscrowError, EscrowStatus, NODE_ROLE, RECEIVER_ROLE, SENDER_ROLE, TX_KIND_ESCROW_CANCEL,
@@ -620,6 +622,9 @@ impl State {
             stall_deadline: 0,
             appellant: String::new(),
             closed_at: 0,
+            signed_verdicts: false,
+            panel_deadline: 0,
+            appeal_panel: Vec::new(),
         });
     }
 
@@ -864,6 +869,32 @@ impl State {
                 .into());
             }
             (deal_rules(), peaceful, reserved)
+        } else if purpose == PURPOSE_VOLUNTEER {
+            if amount != VOLUNTEER_BOND_UPLP {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules(format!(
+                        "a volunteer bond is exactly {VOLUNTEER_BOND_UPLP} µPLP"
+                    ))
+                    .to_string(),
+                )
+                .into());
+            }
+            if asset.as_canonical() != Asset::PLP.as_canonical() {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules("a volunteer bond is PLP only".into()).to_string(),
+                )
+                .into());
+            }
+            if !volunteer_bond_id_ok(escrow_id, creator) {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules(
+                        "bond id must be volunteer-bond:<your address>:<suffix>".into(),
+                    )
+                    .to_string(),
+                )
+                .into());
+            }
+            (volunteer_rules(), 0, 0)
         } else if purpose == PURPOSE_CONTACT {
             (contact_default_rules(), 0, 0)
         } else {
@@ -898,6 +929,18 @@ impl State {
 
         if ce.contains_key(escrow_id) {
             return Err(StateError::Escrow(EscrowError::AlreadyExists.to_string()).into());
+        }
+        if purpose == PURPOSE_VOLUNTEER
+            && ce.values().any(|e| {
+                e.purpose == PURPOSE_VOLUNTEER
+                    && e.status == EscrowStatus::Locked
+                    && &e.creator == creator
+            })
+        {
+            return Err(StateError::Escrow(
+                EscrowError::InvalidRules("already bonded".into()).to_string(),
+            )
+            .into());
         }
         Self::debit_for_escrow_lock_in_maps(
             ab,
@@ -954,9 +997,108 @@ impl State {
                 stall_deadline: 0,
                 appellant: String::new(),
                 closed_at: 0,
+                signed_verdicts: false,
+                panel_deadline: 0,
+                appeal_panel: Vec::new(),
             },
         );
         Ok(())
+    }
+
+    /// Volunteers with a locked bond, sorted. Panels are drawn from this set.
+    pub fn volunteer_roster(&self) -> Vec<String> {
+        Self::roster_of(&self.contact_escrows.read().unwrap())
+    }
+
+    fn roster_of(ce: &HashMap<String, Escrow>) -> Vec<String> {
+        let set: std::collections::BTreeSet<String> = ce
+            .values()
+            .filter(|e| e.purpose == PURPOSE_VOLUNTEER && e.status == EscrowStatus::Locked)
+            .map(|e| e.creator.clone())
+            .collect();
+        set.into_iter().collect()
+    }
+
+    /// True while `addr` sits on a panel of a deal that has not closed. Such a volunteer
+    /// cannot take the bond back.
+    fn seated_on_open_deal(ce: &HashMap<String, Escrow>, addr: &str) -> bool {
+        ce.values().any(|e| {
+            e.purpose == PURPOSE_DEAL
+                && e.status == EscrowStatus::Locked
+                && e.settle_tx_hash.is_empty()
+                && e.signed_verdicts
+                && [&e.first_panel, &e.second_panel, &e.appeal_panel]
+                    .iter()
+                    .any(|panel| panel.iter().any(|k| k == addr))
+        })
+    }
+
+    /// Mark a freshly locked deal as one whose verdicts need signed volunteer votes.
+    /// Called by the transaction paths right after a deal lock.
+    pub fn deal_enable_signed_verdicts(&self, escrow_id: &str) -> Result<()> {
+        let mut ce_arc = self.contact_escrows.write().unwrap();
+        let ce = Arc::make_mut(&mut ce_arc);
+        let stored = ce
+            .get_mut(escrow_id)
+            .ok_or_else(|| StateError::Escrow(EscrowError::NotFound.to_string()))?;
+        if stored.purpose != PURPOSE_DEAL || stored.status != EscrowStatus::Locked {
+            return Err(StateError::Escrow(
+                EscrowError::InvalidStatus(stored.status).to_string(),
+            )
+            .into());
+        }
+        stored.signed_verdicts = true;
+        Ok(())
+    }
+
+    /// Draw a panel of five from the roster for one stage of a deal. The parties, the
+    /// node and every volunteer already seated on this deal are out.
+    fn seat_signed_panel(
+        stored: &Escrow,
+        roster: &[String],
+        stage: Stage,
+        seating_tx: &str,
+    ) -> Result<Vec<String>> {
+        let eligible: Vec<String> = roster
+            .iter()
+            .filter(|k| {
+                **k != stored.creator
+                    && **k != stored.beneficiary
+                    && **k != stored.node
+                    && !stored.first_panel.contains(*k)
+                    && !stored.second_panel.contains(*k)
+                    && !stored.appeal_panel.contains(*k)
+            })
+            .cloned()
+            .collect();
+        let seed = panel_seed(&stored.escrow_id, &stored.terms_hash, stage, seating_tx);
+        seat_panel(&seed, &eligible).ok_or_else(|| {
+            StateError::Escrow(
+                EscrowError::InvalidRules("five volunteers cannot be seated".into()).to_string(),
+            )
+            .into()
+        })
+    }
+
+    /// Check the votes of a settle against the panel for `stage`; the outcome must be the
+    /// one the quorum voted for. Returns the volunteers who cast the winning verdict.
+    fn quorum_for(
+        stored: &Escrow,
+        stage: Stage,
+        panel: &[String],
+        votes: &[SignedVote],
+        want: Verdict,
+    ) -> Result<Vec<String>> {
+        let bad = |m: String| -> PlatariumError {
+            StateError::Escrow(EscrowError::InvalidRules(m).to_string()).into()
+        };
+        let counted = tally(&stored.escrow_id, &stored.terms_hash, stage, panel, votes)
+            .map_err(|e| bad(e.to_string()))?;
+        match counted {
+            Some((verdict, who)) if verdict == want => Ok(who),
+            Some(_) => Err(bad("the panel voted for the other outcome".into())),
+            None => Err(bad("the votes do not reach three matching verdicts".into())),
+        }
     }
 
     /// Bind only the hash of the terms (the text itself stays out of state). A later
@@ -1118,6 +1260,33 @@ impl State {
         settle_tx_hash: &str,
         expected_nonce: Option<u64>,
     ) -> Result<()> {
+        self.escrow_settle_with_votes(
+            settler,
+            escrow_id,
+            amount,
+            fee_uplp,
+            outcome_key,
+            bindings,
+            settle_tx_hash,
+            expected_nonce,
+            &[],
+        )
+    }
+
+    /// [`Self::escrow_settle`] for a tx that carries signed volunteer votes. Deals locked
+    /// by a transaction take their verdicts from `votes`, never from the caller's keys.
+    pub fn escrow_settle_with_votes(
+        &self,
+        settler: &Address,
+        escrow_id: &str,
+        amount: u128,
+        fee_uplp: u128,
+        outcome_key: &str,
+        bindings: AddressBindings,
+        settle_tx_hash: &str,
+        expected_nonce: Option<u64>,
+        votes: &[SignedVote],
+    ) -> Result<()> {
         self.escrow_settle_with_auth(
             settler,
             escrow_id,
@@ -1129,6 +1298,7 @@ impl State {
             bindings,
             settle_tx_hash,
             expected_nonce,
+            votes,
         )
     }
 
@@ -1324,6 +1494,7 @@ impl State {
         bindings: AddressBindings,
         settle_tx_hash: &str,
         expected_nonce: Option<u64>,
+        votes: &[SignedVote],
     ) -> Result<()> {
         if settler.as_str() == TREASURY_ADDRESS {
             return Err(StateError::Escrow(
@@ -1384,6 +1555,13 @@ impl State {
             }
         }
 
+        let signed = entry.signed_verdicts;
+        let roster: Vec<String> =
+            if signed && matches!(auth_key, "complaint" | "seat-second-panel" | "appeal") {
+                Self::roster_of(ce)
+            } else {
+                Vec::new()
+            };
         let stored = ce
             .get_mut(escrow_id)
             .ok_or_else(|| StateError::Escrow(EscrowError::NotFound.to_string()))?;
@@ -1422,6 +1600,14 @@ impl State {
                     EscrowError::InvalidRules("complaint is not from locked phase".into()).to_string(),
                 )
                 .into());
+            }
+            if signed {
+                // The panel is drawn now, from the roster as it stands in this block.
+                let panel = Self::seat_signed_panel(stored, &roster, Stage::First, settle_tx_hash)?;
+                stored.first_panel = panel;
+                stored.panel_instance = PANEL_INSTANCE_FIRST;
+                stored.panel_generation = PANEL_GENERATION_FIRST;
+                stored.panel_deadline = now.saturating_add(DEAL_VOTE_WINDOW);
             }
             stored.complained = true;
             stored.phase = "InDispute".into();
@@ -1491,11 +1677,20 @@ impl State {
                 )
                 .into());
             }
+            let appeal_panel = if signed {
+                Some(Self::seat_signed_panel(stored, &roster, Stage::Appeal, settle_tx_hash)?)
+            } else {
+                None
+            };
             let premium = stored
                 .reserved_fee
                 .saturating_sub(stored.peaceful_fee)
                 .min(stored.amount);
             Self::debit_plp(ab, settler, premium)?;
+            if let Some(panel) = appeal_panel {
+                stored.appeal_panel = panel;
+                stored.panel_deadline = now.saturating_add(DEAL_VOTE_WINDOW);
+            }
             stored.appeal_held = stored.appeal_held.saturating_add(premium);
             stored.appealed = true;
             stored.appellant = settler.clone();
@@ -1508,6 +1703,20 @@ impl State {
         }
 
         if auth_key == "panel-no-result" {
+            if signed {
+                // A panel is silent only after it had its window, and only if no verdict is on file.
+                let waiting = stored.complained
+                    && stored.pending_outcome.is_empty()
+                    && stored.panel_deadline > 0
+                    && now > stored.panel_deadline;
+                if !waiting {
+                    return Err(StateError::Escrow(
+                        EscrowError::InvalidRules("the panel is still inside its window".into())
+                            .to_string(),
+                    )
+                    .into());
+                }
+            }
             stored.panel_no_result = true;
             Self::debit_for_escrow_lock_in_maps(
                 ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
@@ -1521,6 +1730,19 @@ impl State {
                     EscrowError::InvalidRules("second panel is not available".into()).to_string(),
                 )
                 .into());
+            }
+            if signed {
+                let panel = Self::seat_signed_panel(stored, &roster, Stage::Second, settle_tx_hash)?;
+                stored.second_panel = panel;
+                stored.panel_instance = PANEL_INSTANCE_FIRST;
+                stored.panel_generation = PANEL_GENERATION_SECOND;
+                stored.panel_deadline = now.saturating_add(DEAL_VOTE_WINDOW);
+                // The new panel starts with a clean slate; silence is declared again.
+                stored.panel_no_result = false;
+                Self::debit_for_escrow_lock_in_maps(
+                    ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
+                )?;
+                return Ok(());
             }
             let mut keys = bound.volunteer_majority.clone();
             keys.sort();
@@ -1596,6 +1818,16 @@ impl State {
                 )
                 .into());
             }
+            if signed {
+                let want = if auth_key == "appeal-fulfilled" {
+                    Verdict::Fulfilled
+                } else {
+                    Verdict::NotFulfilled
+                };
+                let panel = stored.appeal_panel.clone();
+                let who = Self::quorum_for(stored, Stage::Appeal, &panel, votes, want)?;
+                stored.appeal_majority = who;
+            } else {
             let mut keys = bound.volunteer_majority.clone();
             keys.sort();
             keys.dedup();
@@ -1614,7 +1846,35 @@ impl State {
             }
             keys.truncate(5);
             stored.appeal_majority = keys;
+            }
         } else {
+            if stored.pending_outcome.is_empty() && signed {
+                // First-instance verdict: three matching signed votes from the seated panel.
+                let (stage, panel) = if stored.panel_generation == PANEL_GENERATION_SECOND {
+                    (Stage::Second, stored.second_panel.clone())
+                } else {
+                    (Stage::First, stored.first_panel.clone())
+                };
+                if !stored.complained || stored.panel_no_result {
+                    return Err(StateError::Escrow(
+                        EscrowError::InvalidRules("no panel is waiting for a verdict".into())
+                            .to_string(),
+                    )
+                    .into());
+                }
+                let want = if auth_key == "dispute-fulfilled" {
+                    Verdict::Fulfilled
+                } else {
+                    Verdict::NotFulfilled
+                };
+                let who = Self::quorum_for(stored, stage, &panel, votes, want)?;
+                stored.volunteer_majority = who;
+                Self::open_window(stored, now, auth_key, "PendingVerdict");
+                Self::debit_for_escrow_lock_in_maps(
+                    ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
+                )?;
+                return Ok(());
+            }
             if stored.pending_outcome.is_empty() {
                 let mut keys = bound.volunteer_majority.clone();
                 keys.sort();
@@ -1856,6 +2116,7 @@ impl State {
         bindings: AddressBindings,
         settle_tx_hash: &str,
         expected_nonce: Option<u64>,
+        votes: &[SignedVote],
     ) -> Result<()> {
         // Atomic: validate + debit fee + commit under one lock set (C6).
         let mut ab_arc = self.asset_balances.write().unwrap();
@@ -1888,7 +2149,23 @@ impl State {
                 bindings,
                 settle_tx_hash,
                 expected_nonce,
+                votes,
             );
+        }
+        if entry.purpose == PURPOSE_VOLUNTEER {
+            // The only way out of a bond is back to its owner, and not while seated.
+            if auth_key != "unbond" || settler != &entry.creator {
+                return Err(StateError::Escrow(
+                    EscrowError::UnauthorizedSettler(auth_key.into()).to_string(),
+                )
+                .into());
+            }
+            if Self::seated_on_open_deal(ce, &entry.creator) {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules("seated on an open deal".into()).to_string(),
+                )
+                .into());
+            }
         }
         Self::assert_settler_authorized(settler, &entry, auth_key)?;
         if entry.status != EscrowStatus::Locked {
@@ -2110,6 +2387,7 @@ impl State {
             bindings,
             "",
             expected_nonce,
+            &[],
         )
     }
 
@@ -2151,6 +2429,7 @@ impl State {
                     if let Some(t) = terms {
                         self.deal_bind_terms_hash(rid, &t)?;
                     }
+                    self.deal_enable_signed_verdicts(rid)?;
                 }
                 Ok(())
             }
@@ -2175,7 +2454,10 @@ impl State {
                         .map_err(|e| StateError::Escrow(EscrowError::InvalidRules(e).to_string()))?
                         .unwrap_or_default(),
         };
-                self.escrow_settle(
+                let votes = tx
+                    .deal_votes()
+                    .map_err(|e| StateError::Escrow(EscrowError::InvalidRules(e).to_string()))?;
+                self.escrow_settle_with_votes(
                     &tx.from,
                     rid,
                     tx.amount,
@@ -2184,6 +2466,7 @@ impl State {
                     bindings,
                     &tx.hash,
                     Some(tx.nonce),
+                    &votes,
                 )
             }
             TX_KIND_ESCROW_REFUND => {

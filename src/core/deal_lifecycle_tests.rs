@@ -79,6 +79,31 @@ fn act(state: &State, who: &str, id: &str, key: &str) -> Result<(), crate::error
     )
 }
 
+/// Bond `n` volunteers so a deal locked by a transaction can seat a panel.
+fn seat_roster(state: &State, n: u8) {
+    use crate::modules::escrow::verdict::test_support::Volunteer;
+    for i in 1..=n {
+        let addr = Volunteer::new(i).address;
+        state.set_balance(&addr, crate::modules::escrow::VOLUNTEER_BOND_UPLP);
+        state
+            .escrow_lock(
+                &addr,
+                &format!("volunteer-bond:{addr}:1"),
+                &addr,
+                "",
+                crate::modules::escrow::VOLUNTEER_BOND_UPLP,
+                &Asset::PLP,
+                crate::modules::escrow::PURPOSE_VOLUNTEER,
+                0,
+                0,
+                "bond",
+                0,
+                None,
+            )
+            .unwrap();
+    }
+}
+
 fn bal(state: &State, who: &str) -> u128 {
     state.get_balance(&who.to_string())
 }
@@ -506,6 +531,7 @@ fn settle_tx(from: &str, id: &str, key: &str, writes: &[&str], nonce: u64) -> Tr
 #[test]
 fn terms_are_bound_at_lock_and_a_complaint_must_repeat_them() {
     let state = funded();
+    seat_roster(&state, 5);
     let lock = tx("creator", "beneficiary", "escrow_lock", "terms-1", &["terms:ship it by friday"], 0);
     ExecutionLogic::apply_transaction_effects(&state, &lock).unwrap();
     let e = escrow(&state, "terms-1");
@@ -530,6 +556,7 @@ fn terms_are_bound_at_lock_and_a_complaint_must_repeat_them() {
 #[test]
 fn a_lock_without_terms_keeps_the_empty_hash_and_two_terms_are_refused() {
     let state = funded();
+    seat_roster(&state, 5);
     let plain = tx("creator", "beneficiary", "escrow_lock", "no-terms", &["order:o1"], 0);
     ExecutionLogic::apply_transaction_effects(&state, &plain).unwrap();
     assert_eq!(

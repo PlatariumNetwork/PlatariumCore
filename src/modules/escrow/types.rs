@@ -152,10 +152,24 @@ pub struct Escrow {
     /// Block time at which the deal reached a terminal state. 0 while open.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub closed_at: u64,
+    /// Verdicts need signed volunteer votes and an on-chain panel. Set on every deal that
+    /// is locked by a transaction; deals that predate it keep the old party-supplied keys.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub signed_verdicts: bool,
+    /// Block time until which the seated panel may vote. 0 = no panel seated.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub panel_deadline: u64,
+    /// Five volunteers seated for an appeal (signed-verdict deals).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub appeal_panel: Vec<String>,
 }
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]

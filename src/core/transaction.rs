@@ -248,6 +248,14 @@ impl Transaction {
         Ok(found)
     }
 
+    /// Signed volunteer votes carried in `writes` (`vote:<stage>:<address>:<verdict>:<sig>`).
+    /// They ride in the signed payload; nobody who carries the tx can add or change one.
+    pub fn deal_votes(
+        &self,
+    ) -> std::result::Result<Vec<crate::modules::escrow::verdict::SignedVote>, String> {
+        crate::modules::escrow::verdict::parse_votes(self.writes.iter()).map_err(|e| e.to_string())
+    }
+
     /// Escrow id from `escrow_id` or legacy `request_id_hash`.
     pub fn escrow_id(&self) -> Option<&str> {
         self.escrow_id

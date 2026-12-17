@@ -83,6 +83,17 @@ pub fn conflict_touch_set_with_state(tx: &Transaction, state: Option<&State>) ->
                 if !entry.node.is_empty() {
                     set.insert(entry.node);
                 }
+                // Volunteers on any panel can be paid at settle.
+                for k in entry
+                    .first_panel
+                    .iter()
+                    .chain(entry.second_panel.iter())
+                    .chain(entry.appeal_panel.iter())
+                    .chain(entry.volunteer_majority.iter())
+                    .chain(entry.appeal_majority.iter())
+                {
+                    set.insert(k.clone());
+                }
                 // Commission recipients are credited at settle, so they must conflict.
                 for c in &entry.conditions {
                     if !c.recipient_is_role() {
@@ -92,6 +103,20 @@ pub fn conflict_touch_set_with_state(tx: &Transaction, state: Option<&State>) ->
                     }
                 }
             }
+        }
+        // Panels are drawn from the whole volunteer roster. Anything that reads or changes
+        // the roster must not run beside another such tx, or the parallel result could
+        // differ from the sequential one.
+        let key = tx.settle_outcome_key.as_deref().unwrap_or("");
+        let touches_roster = tx.purpose.as_deref() == Some("volunteer")
+            || matches!(key, "complaint" | "appeal" | "seat-second-panel" | "unbond")
+            || state
+                .zip(tx.escrow_id())
+                .and_then(|(st, id)| st.get_escrow(id))
+                .map(|e| e.purpose == "volunteer")
+                .unwrap_or(false);
+        if touches_roster {
+            set.insert("roster:volunteers".to_string());
         }
         // Escrow lock: settle_payee/settle_node on the lock tx are the bindings being fixed.
         if matches!(tx.effective_tx_kind().unwrap_or(""), TX_KIND_ESCROW_LOCK) {
@@ -224,5 +249,43 @@ mod tests {
         assert!(with.contains(&payee), "lock-time payee must conflict");
         assert!(with.contains(&node), "lock-time node must conflict");
         assert!(with.contains(&creator));
+    }
+
+    #[test]
+    fn panel_changes_serialize_and_panel_members_conflict() {
+        use crate::modules::escrow::types::EscrowStatus;
+        let state = State::new();
+        state.set_balance(&"C".to_string(), 10_000_000_000);
+        state
+            .escrow_lock(
+                &"C".to_string(), "deal-1", "B", "N", 2_500_000_000, &Asset::PLP, "deal", 0, 0, "l", 0, None,
+            )
+            .unwrap();
+        let mut e = state.get_escrow("deal-1").unwrap();
+        e.first_panel = vec!["V1".into(), "V2".into()];
+        e.appeal_majority = vec!["V9".into()];
+        e.status = EscrowStatus::Locked;
+        state.restore_escrow(e);
+
+        let mut settle = Transaction::new(
+            "C".into(), "X".into(), Asset::PLP, 1, 1, 0, HashSet::new(), HashSet::new(), "s".into(), "s".into(),
+        )
+        .unwrap();
+        settle.tx_kind = Some(TX_KIND_ESCROW_SETTLE.into());
+        settle.escrow_id = Some("deal-1".into());
+        settle.settle_outcome_key = Some("complaint".into());
+        let set = conflict_touch_set_with_state(&settle, Some(&state));
+        assert!(set.contains("V1") && set.contains("V2") && set.contains("V9"));
+        assert!(set.contains("roster:volunteers"), "seating reads the whole roster");
+
+        settle.settle_outcome_key = Some("accept".into());
+        let set = conflict_touch_set_with_state(&settle, Some(&state));
+        assert!(!set.contains("roster:volunteers"), "a plain accept does not");
+
+        let mut bond = settle.clone();
+        bond.tx_kind = Some(TX_KIND_ESCROW_LOCK.into());
+        bond.purpose = Some("volunteer".into());
+        bond.escrow_id = Some("volunteer-bond:V1:1".into());
+        assert!(conflict_touch_set(&bond).contains("roster:volunteers"));
     }
 }

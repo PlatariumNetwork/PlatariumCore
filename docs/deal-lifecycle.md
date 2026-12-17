@@ -49,6 +49,39 @@ Written as `cond:<json>` entries in the signed `writes`:
 
 Unknown kinds or fields are rejected.
 
+## Volunteer verdicts
+
+Core, not a caller, decides who judges and who is paid.
+
+**Roster.** A volunteer is a wallet with a locked escrow of purpose `volunteer`, id
+`volunteer-bond:<address>:<suffix>`, exactly `VOLUNTEER_BOND_UPLP` (100 PLP). One live bond
+per address. The creator can unbond (`unbond`), except while seated on an open deal.
+
+**Seating.** A panel is five volunteers. Core derives them from
+`sha256(domain || sha256(escrow_id) || terms_hash || stage || seating tx hash)`, picking
+by `sha256(seed || seat)` over the sorted eligible roster. Excluded: creator, beneficiary,
+node and earlier panels. Complaint seats the first panel, `seat-second-panel` the second,
+`appeal` the appeal panel. If a panel cannot be seated the tx is rejected and nothing is charged.
+
+**Votes.** Each volunteer signs with their own key
+`{domain:"platarium-deal-vote-v1", escrow_id, stage, terms_hash, verdict}` (keys sorted).
+Votes travel in the settle tx's signed `writes` as `vote:<stage>:<address>:<verdict>:<sig>`.
+Three matching of five decide. Only the winners are paid; `volunteer_majority` and
+`appeal_majority` are written by Core. An outsider, wrong stage, bad signature, duplicate or
+malformed vote fails the whole tx.
+
+**Windows.** A seated panel has `DEAL_VOTE_WINDOW` (3 days) to vote. `panel-no-result` is
+accepted only after it. A second panel restarts the window. `dispute-unresolved` is accepted
+only after the second panel was silent. The 7-day complaint stall and the appeal fallback
+are still enforced by the block-start sweep.
+
+Deals locked through a transaction use this path (`signed_verdicts`). Deals that existed
+before, or were locked directly in state, keep the legacy flow.
+
+Not done: no slashing of volunteers who do not vote. Sybil resistance is the bond price only.
+The seating seed includes the seating tx hash, so a complaint sender can retry with a
+different tx hash to shop for a panel at the cost of fees.
+
 ## Rolling out
 
 This changes execution and the state root for deals. All nodes must run the new Core and the
@@ -57,7 +90,5 @@ the sweep and will diverge.
 
 ## Not covered yet
 
-- Verdict transport: how volunteers sign and submit verdicts. A complaint that gets no
-  verdict now ends in a refund after 7 days instead of freezing, but real verdicts still
-  need their own signature design.
+- Slashing for volunteers who stay silent.
 - A cap on open deals per address.

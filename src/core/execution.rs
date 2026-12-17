@@ -201,6 +201,7 @@ impl ExecutionLogic {
                     if let Some(t) = terms {
                         state.deal_bind_terms_hash(rid, &t)?;
                     }
+                    state.deal_enable_signed_verdicts(rid)?;
                 }
                 Ok(())
             }
@@ -223,7 +224,10 @@ impl ExecutionLogic {
                         .map_err(|e| PlatariumError::State(format!("invalid deal terms: {e}")))?
                         .unwrap_or_default(),
         };
-                state.escrow_settle(
+                let votes = tx
+                    .deal_votes()
+                    .map_err(|e| PlatariumError::State(format!("invalid volunteer votes: {e}")))?;
+                state.escrow_settle_with_votes(
                     &tx.from,
                     rid,
                     tx.amount,
@@ -232,6 +236,7 @@ impl ExecutionLogic {
                     bindings,
                     &tx.hash,
                     Some(tx.nonce),
+                    &votes,
                 )
             }
             Some(TX_KIND_ESCROW_REFUND) => {

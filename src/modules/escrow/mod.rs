@@ -7,6 +7,7 @@ pub mod conditions;
 pub mod deal;
 pub mod rules;
 pub mod types;
+pub mod verdict;
 
 #[cfg(test)]
 mod engine_tests;
@@ -18,7 +19,8 @@ pub use conditions::{
 };
 pub use deal::{
     DEAL_APPEAL_TTL, DEAL_DEFAULT_TTL, DEAL_DISPUTE_TTL, DEAL_MAX_TTL, DEAL_MIN_AMOUNT_UPLP,
-    DEAL_MIN_TTL, DEAL_MAX_CLOCK_STEP,
+    DEAL_MIN_TTL, DEAL_MAX_CLOCK_STEP, DEAL_VOTE_WINDOW, PURPOSE_VOLUNTEER, VOLUNTEER_BOND_PREFIX,
+    VOLUNTEER_BOND_UPLP, volunteer_bond_id_ok, volunteer_rules,
     deal_fee_uplp, deal_rules, hash_deal_terms, split_volunteer_premium, DEAL_PEACEFUL_HOLD,
     PANEL_GENERATION_FIRST, PANEL_GENERATION_SECOND, PANEL_INSTANCE_FIRST, PURPOSE_DEAL,
 };

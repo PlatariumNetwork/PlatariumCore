@@ -174,7 +174,10 @@ fn execute_parallel_waves(
 /// R2-M7: touch-set from tx fields plus lock-time escrow bindings (creator/beneficiary/node).
 fn record_touched(state: &State, tx: &Transaction, touched: &mut BTreeSet<String>) {
     for a in touch_set(tx) {
-        touched.insert(a);
+        // `roster:` keys only order parallel txs; they are not accounts.
+        if !a.starts_with("roster:") {
+            touched.insert(a);
+        }
     }
     if let Some(eid) = tx.escrow_id() {
         if let Some(entry) = state.get_escrow(eid) {
@@ -185,7 +188,20 @@ fn record_touched(state: &State, tx: &Transaction, touched: &mut BTreeSet<String
                 touched.insert(entry.beneficiary);
             }
             if !entry.node.is_empty() {
-                touched.insert(entry.node);
+                touched.insert(entry.node.clone());
+            }
+            // Everyone a settle can pay besides the parties: volunteers who voted the
+            // standing verdict, and the recipients of lock-time conditions. Their balances
+            // changed, so they belong in the durable post-images.
+            for k in entry.volunteer_majority.iter().chain(entry.appeal_majority.iter()) {
+                touched.insert(k.clone());
+            }
+            for c in &entry.conditions {
+                if !c.recipient_is_role() {
+                    if let Some(a) = c.recipient_address() {
+                        touched.insert(a);
+                    }
+                }
             }
         }
     }
@@ -402,5 +418,34 @@ mod tests {
         assert_eq!(seq.diff.content_fingerprint(), par.diff.content_fingerprint());
         assert_eq!(seq.diff.post_state_root, par.diff.post_state_root);
         assert!(par.waves.len() >= 2, "shared from must force extra wave");
+    }
+
+    #[test]
+    fn post_images_include_volunteers_and_condition_recipients() {
+        use crate::modules::escrow::Condition;
+        let state = State::new();
+        state.set_balance(&"C".to_string(), 10_000_000_000);
+        state
+            .escrow_lock_with_conditions(
+                &"C".to_string(), "deal-1", "B", "N", 2_500_000_000, &Asset::PLP, "deal", 0, 0, "l", 0, None,
+                vec![Condition::Fee { bps: 500, recipient: "PxCompany".into() }],
+            )
+            .unwrap();
+        let mut e = state.get_escrow("deal-1").unwrap();
+        e.volunteer_majority = vec!["V1".into(), "V2".into(), "V3".into()];
+        e.appeal_majority = vec!["V7".into()];
+        state.restore_escrow(e);
+
+        let mut tx = Transaction::new(
+            "C".into(), "X".into(), Asset::PLP, 1, 1, 0, HashSet::new(), HashSet::new(), "s".into(), "s".into(),
+        )
+        .unwrap();
+        tx.escrow_id = Some("deal-1".into());
+        let mut touched = BTreeSet::new();
+        record_touched(&state, &tx, &mut touched);
+        for who in ["C", "B", "N", "V1", "V2", "V3", "V7", "PxCompany"] {
+            assert!(touched.contains(who), "{who} was paid and must be in the durable post-images");
+        }
+        assert!(touched.iter().all(|a| !a.starts_with("roster:")));
     }
 }

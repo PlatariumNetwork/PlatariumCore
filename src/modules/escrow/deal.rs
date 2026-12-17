@@ -95,6 +95,43 @@ pub const DEAL_DISPUTE_TTL: u64 = 7 * DEAL_DAY;
 pub const DEAL_APPEAL_TTL: u64 = 7 * DEAL_DAY;
 /// Smallest deal. Keeps dust deals from filling state: 1 PLP.
 pub const DEAL_MIN_AMOUNT_UPLP: u128 = MICRO_PLP_PER_PLP;
+/// A seated panel has this long to vote before a party may call the panel silent
+/// (`panel-no-result`) and, on the second panel, close the deal as unresolved.
+pub const DEAL_VOTE_WINDOW: u64 = 3 * DEAL_DAY;
+
+// --- Volunteer roster ----------------------------------------------------------------
+
+/// A volunteer is a wallet with a locked bond, recorded as an escrow with this purpose.
+pub const PURPOSE_VOLUNTEER: &str = "volunteer";
+/// Bond a volunteer locks to sit on panels: 100 PLP. Returned on `unbond` when the
+/// volunteer is not seated on an open deal.
+pub const VOLUNTEER_BOND_UPLP: u128 = 100 * MICRO_PLP_PER_PLP;
+/// Escrow id of a bond is `volunteer-bond:<address>:<suffix>`, so one address cannot
+/// register another address's bond.
+pub const VOLUNTEER_BOND_PREFIX: &str = "volunteer-bond:";
+
+/// True when `escrow_id` is a bond id owned by `creator`.
+pub fn volunteer_bond_id_ok(escrow_id: &str, creator: &str) -> bool {
+    escrow_id
+        .strip_prefix(VOLUNTEER_BOND_PREFIX)
+        .and_then(|rest| rest.strip_prefix(creator))
+        .and_then(|rest| rest.strip_prefix(':'))
+        .map(|suffix| !suffix.is_empty())
+        .unwrap_or(false)
+}
+
+/// Bond settlement marker: the only way out is back to the volunteer.
+pub fn volunteer_rules() -> EscrowRules {
+    let back = || {
+        vec![RuleShare {
+            address: SENDER_ROLE.into(),
+            percentage: 100,
+        }]
+    };
+    EscrowRules::new()
+        .with_outcome("accept", back())
+        .with_outcome("unbond", back())
+}
 
 /// Split `premium` among majority keys. Remainder μPLP goes one at a time in sort order.
 pub fn split_volunteer_premium(premium: u128, keys: &[String]) -> Vec<(String, u128)> {
@@ -210,6 +247,17 @@ mod tests {
     #[test]
     fn deal_rules_hash_differs_from_contact() {
         assert_ne!(deal_rules().hash_hex(), contact_default_rules().hash_hex());
+    }
+
+    #[test]
+    fn bond_ids_belong_to_their_owner() {
+        assert!(volunteer_bond_id_ok("volunteer-bond:Px1:a", "Px1"));
+        assert!(!volunteer_bond_id_ok("volunteer-bond:Px1:", "Px1"));
+        assert!(!volunteer_bond_id_ok("volunteer-bond:Px1:a", "Px2"));
+        assert!(!volunteer_bond_id_ok("volunteer-bond:Px10:a", "Px1"));
+        assert!(!volunteer_bond_id_ok("other:Px1:a", "Px1"));
+        volunteer_rules().validate_outcome("unbond").unwrap();
+        volunteer_rules().validate_outcome("accept").unwrap();
     }
 
     #[test]
