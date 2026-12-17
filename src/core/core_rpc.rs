@@ -251,7 +251,8 @@ pub fn dispatch_rpc(method: &str, params: &Value) -> Result<String> {
                     "batch.transactions must be an array".into(),
                 ));
             }
-            let batch = OrderedBatch::new(batch_id, height, transactions)?;
+            let timestamp = batch_val.get("timestamp").and_then(|v| v.as_u64()).unwrap_or(0);
+            let batch = OrderedBatch::new(batch_id, height, transactions)?.with_timestamp(timestamp);
             let state = load_state_file(Path::new(&path))?;
             let out = execute_ordered_batch(
                 &state,
@@ -342,7 +343,8 @@ pub fn dispatch_rpc(method: &str, params: &Value) -> Result<String> {
                     "batch.transactions must be an array".into(),
                 ));
             }
-            let batch = OrderedBatch::new(batch_id, height, transactions)?;
+            let timestamp = batch_val.get("timestamp").and_then(|v| v.as_u64()).unwrap_or(0);
+            let batch = OrderedBatch::new(batch_id, height, transactions)?.with_timestamp(timestamp);
             let state = load_state_file(Path::new(&path))?;
             let live_root = state.snapshot().compute_state_root();
             // Issue #41: single prepare→execute→validate entry; invalid execute stops before persist.
@@ -403,7 +405,8 @@ pub fn dispatch_rpc(method: &str, params: &Value) -> Result<String> {
                     "batch.transactions must be an array".into(),
                 ));
             }
-            let batch = OrderedBatch::new(batch_id, height, transactions)?;
+            let timestamp = batch_val.get("timestamp").and_then(|v| v.as_u64()).unwrap_or(0);
+            let batch = OrderedBatch::new(batch_id, height, transactions)?.with_timestamp(timestamp);
             let state = load_state_file(Path::new(&path))?;
             let res =
                 finalize_prepare_execute_validate(&state, &batch, ExecuteOptions { parallel })?;

@@ -186,6 +186,9 @@ pub fn block_cycle_json(params: &Value) -> Result<String> {
     let mut applied: Vec<Value> = Vec::new();
     let mut final_state_root: Option<String> = None;
     if apply_txs {
+        // Block start: the block timestamp is the deal clock; deals past their deadline
+        // close before this block's txs.
+        crate::core::state_file::state_begin_block_json(path, timestamp.max(0) as u64)?;
         for tx_json in &valid_tx_jsons {
             let out = state_apply_tx_json(path, tx_json)?;
             let v: Value = serde_json::from_str(&out)

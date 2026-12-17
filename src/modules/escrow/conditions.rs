@@ -8,6 +8,8 @@
 //! Supported kinds:
 //! - `fee`: a commission deducted from what the beneficiary would receive and paid to
 //!   `recipient`. Refunds to the creator never carry a fee.
+//! - `expiry`: how many seconds of block time the deal may sit untouched before Core refunds the
+//!   creator. Without it the protocol default applies; every deal has an end.
 //!
 //! Unknown kinds are rejected (fail closed). A signed condition is never silently dropped.
 
@@ -23,6 +25,7 @@ pub const MAX_CONDITIONS: usize = 8;
 /// Ceiling for the sum of all fee conditions, in basis points (30%).
 pub const MAX_FEE_BPS_TOTAL: u32 = 3_000;
 const BPS_DENOM: u128 = 10_000;
+use super::deal::{DEAL_DEFAULT_TTL, DEAL_MAX_TTL, DEAL_MIN_TTL};
 const TREASURY_ROLE: &str = "treasury";
 const BURN_ROLE: &str = "burn";
 
@@ -32,6 +35,8 @@ pub enum Condition {
     /// Commission in basis points of the beneficiary's credit, paid to `recipient`.
     /// `recipient` is an address, or the role `treasury` / `burn`.
     Fee { bps: u32, recipient: String },
+    /// Seconds an idle deal lives before the creator is refunded.
+    Expiry { seconds: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +47,8 @@ pub enum ConditionError {
     FeeTotalTooHigh(u32),
     EmptyRecipient,
     RecipientIsParty(String),
+    BadExpiry(u64),
+    DuplicateExpiry,
 }
 
 impl std::fmt::Display for ConditionError {
@@ -55,19 +62,24 @@ impl std::fmt::Display for ConditionError {
             }
             Self::EmptyRecipient => write!(f, "fee recipient is empty"),
             Self::RecipientIsParty(a) => write!(f, "fee recipient {a} is a party to the deal"),
+            Self::BadExpiry(b) => {
+                write!(f, "expiry {b} s out of range {DEAL_MIN_TTL}..={DEAL_MAX_TTL}")
+            }
+            Self::DuplicateExpiry => write!(f, "only one expiry condition is allowed"),
         }
     }
 }
 
 impl Condition {
-    /// Where the money goes, with roles resolved.
-    pub fn recipient_address(&self) -> String {
+    /// Where the money goes, with roles resolved. `None` for conditions that pay nobody.
+    pub fn recipient_address(&self) -> Option<String> {
         match self {
-            Self::Fee { recipient, .. } => match recipient.trim() {
+            Self::Fee { recipient, .. } => Some(match recipient.trim() {
                 TREASURY_ROLE => TREASURY_ADDRESS.to_string(),
                 BURN_ROLE => BURN_ROLE.to_string(),
                 other => other.to_string(),
-            },
+            }),
+            Self::Expiry { .. } => None,
         }
     }
 
@@ -77,6 +89,7 @@ impl Condition {
             Self::Fee { recipient, .. } => {
                 matches!(recipient.trim(), TREASURY_ROLE | BURN_ROLE)
             }
+            Self::Expiry { .. } => false,
         }
     }
 
@@ -116,8 +129,18 @@ pub fn validate_conditions(conditions: &[Condition]) -> Result<(), ConditionErro
         return Err(ConditionError::TooMany);
     }
     let mut total: u32 = 0;
+    let mut expiries = 0;
     for c in conditions {
         match c {
+            Condition::Expiry { seconds } => {
+                if *seconds < DEAL_MIN_TTL || *seconds > DEAL_MAX_TTL {
+                    return Err(ConditionError::BadExpiry(*seconds));
+                }
+                expiries += 1;
+                if expiries > 1 {
+                    return Err(ConditionError::DuplicateExpiry);
+                }
+            }
             Condition::Fee { bps, recipient } => {
                 if *bps == 0 || *bps > MAX_FEE_BPS_TOTAL {
                     return Err(ConditionError::BadBps(*bps));
@@ -143,12 +166,24 @@ pub fn validate_for_deal(
 ) -> Result<(), ConditionError> {
     validate_conditions(conditions)?;
     for c in conditions {
-        let to = c.recipient_address();
-        if to == creator || to == beneficiary {
-            return Err(ConditionError::RecipientIsParty(to));
+        if let Some(to) = c.recipient_address() {
+            if to == creator || to == beneficiary {
+                return Err(ConditionError::RecipientIsParty(to));
+            }
         }
     }
     Ok(())
+}
+
+/// Seconds an idle deal may live: the `expiry` condition, or the protocol default.
+pub fn lock_ttl(conditions: &[Condition]) -> u64 {
+    conditions
+        .iter()
+        .find_map(|c| match c {
+            Condition::Expiry { seconds } => Some(*seconds),
+            _ => None,
+        })
+        .unwrap_or(DEAL_DEFAULT_TTL)
 }
 
 /// Hex SHA-256 of the canonical condition list. Empty list ⇒ empty string, so deals
@@ -177,10 +212,13 @@ pub fn split_beneficiary_credit(conditions: &[Condition], gross: u128) -> (Vec<(
             Condition::Fee { bps, .. } => {
                 let amount = bps_of(gross, *bps).min(gross - taken);
                 if amount > 0 {
-                    payouts.push((c.recipient_address(), amount));
-                    taken += amount;
+                    if let Some(to) = c.recipient_address() {
+                        payouts.push((to, amount));
+                        taken += amount;
+                    }
                 }
             }
+            Condition::Expiry { .. } => {}
         }
     }
     (payouts, gross - taken)
@@ -287,11 +325,12 @@ mod tests {
 
     #[test]
     fn roles_resolve() {
-        assert_eq!(fee(100, "treasury").recipient_address(), TREASURY_ADDRESS);
-        assert_eq!(fee(100, "burn").recipient_address(), "burn");
+        assert_eq!(fee(100, "treasury").recipient_address().as_deref(), Some(TREASURY_ADDRESS));
+        assert_eq!(fee(100, "burn").recipient_address().as_deref(), Some("burn"));
         assert!(fee(100, "treasury").recipient_is_role());
         assert!(!fee(100, "PxC").recipient_is_role());
-        assert_eq!(fee(100, "PxC").recipient_address(), "PxC");
+        assert_eq!(fee(100, "PxC").recipient_address().as_deref(), Some("PxC"));
+        assert_eq!(Condition::Expiry { seconds: DEAL_MIN_TTL }.recipient_address(), None);
     }
 
     #[test]
@@ -317,6 +356,35 @@ mod tests {
         let (payouts, net) = split_beneficiary_credit(&cs, 1_000_000);
         assert_eq!(payouts, vec![("PxC".to_string(), 100_000), ("PxD".to_string(), 25_000)]);
         assert_eq!(net, 875_000);
+    }
+
+    #[test]
+    fn expiry_is_bounded_and_single() {
+        let ok = Condition::Expiry { seconds: DEAL_DEFAULT_TTL };
+        assert!(validate_conditions(&[ok.clone()]).is_ok());
+        assert_eq!(
+            validate_conditions(&[Condition::Expiry { seconds: DEAL_MIN_TTL - 1 }]),
+            Err(ConditionError::BadExpiry(DEAL_MIN_TTL - 1))
+        );
+        assert_eq!(
+            validate_conditions(&[Condition::Expiry { seconds: DEAL_MAX_TTL + 1 }]),
+            Err(ConditionError::BadExpiry(DEAL_MAX_TTL + 1))
+        );
+        assert_eq!(
+            validate_conditions(&[ok.clone(), Condition::Expiry { seconds: DEAL_MIN_TTL }]),
+            Err(ConditionError::DuplicateExpiry)
+        );
+        assert_eq!(lock_ttl(&[]), DEAL_DEFAULT_TTL);
+        assert_eq!(lock_ttl(&[Condition::Expiry { seconds: DEAL_MIN_TTL }]), DEAL_MIN_TTL);
+        assert_eq!(lock_ttl(&[fee(100, "PxC")]), DEAL_DEFAULT_TTL);
+    }
+
+    #[test]
+    fn expiry_does_not_touch_the_fee_split() {
+        let cs = [Condition::Expiry { seconds: DEAL_MIN_TTL }, fee(1_000, "PxC")];
+        let (payouts, net) = split_beneficiary_credit(&cs, 1_000);
+        assert_eq!(payouts, vec![("PxC".to_string(), 100)]);
+        assert_eq!(net, 900);
     }
 
     #[test]

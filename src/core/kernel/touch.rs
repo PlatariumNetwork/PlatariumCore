@@ -86,7 +86,9 @@ pub fn conflict_touch_set_with_state(tx: &Transaction, state: Option<&State>) ->
                 // Commission recipients are credited at settle, so they must conflict.
                 for c in &entry.conditions {
                     if !c.recipient_is_role() {
-                        set.insert(c.recipient_address());
+                        if let Some(a) = c.recipient_address() {
+                            set.insert(a);
+                        }
                     }
                 }
             }
@@ -102,7 +104,9 @@ pub fn conflict_touch_set_with_state(tx: &Transaction, state: Option<&State>) ->
             if let Ok(conditions) = tx.lock_conditions() {
                 for c in &conditions {
                     if !c.recipient_is_role() {
-                        set.insert(c.recipient_address());
+                        if let Some(a) = c.recipient_address() {
+                            set.insert(a);
+                        }
                     }
                 }
             }

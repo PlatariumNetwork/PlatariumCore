@@ -17,9 +17,11 @@ use crate::core::contact_escrow::{ContactEscrowEntry, EscrowOutcome};
 use crate::core::transaction::{Transaction, TransactionValidationError};
 use crate::modules::contacteconomy::{contact_default_rules, PURPOSE_CONTACT, PURPOSE_DEAL};
 use crate::modules::escrow::conditions::{
-    conditions_hash, split_beneficiary_credit, validate_for_deal, Condition,
+    conditions_hash, lock_ttl, split_beneficiary_credit, validate_for_deal, Condition,
 };
 use crate::modules::escrow::deal::{
+    DEAL_APPEAL_TTL, DEAL_DEFAULT_TTL, DEAL_DISPUTE_TTL, DEAL_MAX_CLOCK_STEP, DEAL_MIN_AMOUNT_UPLP,
+    DEAL_RETENTION,
     deal_fee_uplp, deal_rules, hash_deal_terms, split_volunteer_premium, DEAL_PEACEFUL_HOLD,
     PANEL_GENERATION_FIRST, PANEL_GENERATION_SECOND, PANEL_INSTANCE_FIRST,
 };
@@ -615,6 +617,10 @@ impl State {
             appeal_majority: Vec::new(),
             conditions: Vec::new(),
             conditions_hash: String::new(),
+            lock_deadline: 0,
+            stall_deadline: 0,
+            appellant: String::new(),
+            closed_at: 0,
         });
     }
 
@@ -818,7 +824,19 @@ impl State {
             .into());
         }
         let is_deal = purpose == PURPOSE_DEAL;
+        let now = self.logical_time();
+        let created_at = if is_deal && created_at == 0 { now } else { created_at };
+        let lock_deadline = if is_deal { now.saturating_add(lock_ttl(&conditions)) } else { 0 };
         let (rules, peaceful_fee, reserved_fee) = if is_deal {
+            if amount < DEAL_MIN_AMOUNT_UPLP {
+                return Err(StateError::Escrow(
+                    EscrowError::InvalidRules(format!(
+                        "deal amount below the minimum of {DEAL_MIN_AMOUNT_UPLP} µPLP"
+                    ))
+                    .to_string(),
+                )
+                .into());
+            }
             if node.trim().is_empty() {
                 return Err(StateError::Escrow(
                     EscrowError::InvalidRules("deal lock requires a node".into()).to_string(),
@@ -933,8 +951,30 @@ impl State {
                 appeal_majority: Vec::new(),
                 conditions,
                 conditions_hash,
+                lock_deadline,
+                stall_deadline: 0,
+                appellant: String::new(),
+                closed_at: 0,
             },
         );
+        Ok(())
+    }
+
+    /// Bind only the hash of the terms (the text itself stays out of state). A later
+    /// complaint or appeal must present bytes with the same hash.
+    pub fn deal_bind_terms_hash(&self, escrow_id: &str, terms: &[u8]) -> Result<()> {
+        let mut ce_arc = self.contact_escrows.write().unwrap();
+        let ce = Arc::make_mut(&mut ce_arc);
+        let stored = ce
+            .get_mut(escrow_id)
+            .ok_or_else(|| StateError::Escrow(EscrowError::NotFound.to_string()))?;
+        if stored.purpose != PURPOSE_DEAL || stored.status != EscrowStatus::Locked {
+            return Err(StateError::Escrow(
+                EscrowError::InvalidStatus(stored.status).to_string(),
+            )
+            .into());
+        }
+        stored.terms_hash = hash_deal_terms(terms);
         Ok(())
     }
 
@@ -1223,7 +1263,7 @@ impl State {
                 }
                 Self::credit_plp(ab, &entry.creator, entry.amount - reserved);
             }
-            "cancel" | "dispute-unresolved" => {
+            "cancel" | "dispute-unresolved" | "expire" => {
                 Self::credit_plp(ab, &entry.creator, entry.amount);
             }
             "appeal-fulfilled" => {
@@ -1386,6 +1426,7 @@ impl State {
             }
             stored.complained = true;
             stored.phase = "InDispute".into();
+            stored.stall_deadline = now.saturating_add(DEAL_DISPUTE_TTL);
             Self::debit_for_escrow_lock_in_maps(
                 ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
             )?;
@@ -1458,7 +1499,9 @@ impl State {
             Self::debit_plp(ab, settler, premium)?;
             stored.appeal_held = stored.appeal_held.saturating_add(premium);
             stored.appealed = true;
+            stored.appellant = settler.clone();
             stored.phase = "InAppeal".into();
+            stored.stall_deadline = now.saturating_add(DEAL_APPEAL_TTL);
             Self::debit_for_escrow_lock_in_maps(
                 ab, ub, nonces, settler, &Asset::PLP, 0, fee_uplp, expected_nonce,
             )?;
@@ -1645,6 +1688,7 @@ impl State {
         Self::apply_deal_credits(ab, &snapshot, &outcome);
         stored.settle_tx_hash = settle_tx_hash.to_string();
         stored.phase = "Closed".into();
+        stored.closed_at = now;
         let refunded = matches!(
             outcome.as_str(),
             "dispute-not-fulfilled" | "cancel" | "dispute-unresolved"
@@ -1659,53 +1703,158 @@ impl State {
         Ok(())
     }
 
-    /// Protocol step: after the deadline block, before later user txs.
-    pub fn apply_deal_windows(&self) -> Result<()> {
+    /// Start of a block: advance the logical clock to the block's consensus timestamp
+    /// (unix seconds) and close every deal whose deadline has passed. Runs before the
+    /// block's own txs. Returns the addresses whose balances changed so the caller can
+    /// include them in the post-images.
+    ///
+    /// The clock only moves forward, and by at most `DEAL_MAX_CLOCK_STEP` per block once
+    /// it has a first value. Timestamp 0 carries no time: nothing happens.
+    pub fn begin_block(&self, timestamp: u64) -> Result<Vec<String>> {
+        if timestamp == 0 {
+            return Ok(Vec::new());
+        }
         let now = self.logical_time();
-        let ids: Vec<String> = {
+        if timestamp > now {
+            let next = if now == 0 {
+                timestamp
+            } else {
+                timestamp.min(now.saturating_add(DEAL_MAX_CLOCK_STEP))
+            };
+            self.set_logical_time(next);
+        }
+        self.apply_deal_windows()
+    }
+
+    /// Protocol sweep: no deal can stay open forever.
+    ///
+    /// - pending close (mutual accept / cancel / first verdict) past its hold: pay it;
+    /// - idle `Locked` deal past `lock_deadline`: refund the creator (`expire`);
+    /// - complaint with no verdict past `stall_deadline`: `dispute-unresolved`;
+    /// - appeal with no verdict past `stall_deadline`: first verdict stands, fee returned;
+    /// - closed deals past the retention window: compact heavy fields.
+    ///
+    /// Deals locked before deadlines existed get theirs from the first sweep.
+    pub fn apply_deal_windows(&self) -> Result<Vec<String>> {
+        let now = self.logical_time();
+        let mut ids: Vec<String> = {
             let ce = self.contact_escrows.read().unwrap();
             ce.iter()
-                .filter(|(_, e)| {
-                    e.purpose == PURPOSE_DEAL
-                        && e.status == EscrowStatus::Locked
-                        && e.settle_tx_hash.is_empty()
-                        && !e.appealed
-                        && !e.pending_outcome.is_empty()
-                        && now > e.pending_deadline
-                })
+                .filter(|(_, e)| e.purpose == PURPOSE_DEAL)
                 .map(|(id, _)| id.clone())
                 .collect()
         };
+        ids.sort();
+        let mut touched: Vec<String> = Vec::new();
+        let mut ab_arc = self.asset_balances.write().unwrap();
+        let mut ce_arc = self.contact_escrows.write().unwrap();
+        let ab = Arc::make_mut(&mut ab_arc);
+        let ce = Arc::make_mut(&mut ce_arc);
         for id in ids {
-            let mut ab_arc = self.asset_balances.write().unwrap();
-            let mut ce_arc = self.contact_escrows.write().unwrap();
-            let ab = Arc::make_mut(&mut ab_arc);
-            let ce = Arc::make_mut(&mut ce_arc);
             let Some(stored) = ce.get_mut(&id) else {
                 continue;
             };
-            if stored.status != EscrowStatus::Locked || stored.appealed {
+            if stored.status != EscrowStatus::Locked || !stored.settle_tx_hash.is_empty() {
+                Self::compact_closed(stored, now);
                 continue;
             }
-            if now <= stored.pending_deadline {
-                continue;
+            // Deadlines for deals that predate them.
+            if stored.lock_deadline == 0 {
+                stored.lock_deadline = now.saturating_add(DEAL_DEFAULT_TTL);
             }
+            let stalled_phase = stored.appealed
+                || (stored.complained && stored.pending_outcome.is_empty());
+            if stalled_phase && stored.stall_deadline == 0 {
+                stored.stall_deadline = now.saturating_add(if stored.appealed {
+                    DEAL_APPEAL_TTL
+                } else {
+                    DEAL_DISPUTE_TTL
+                });
+            }
+
             let snapshot = stored.clone();
-            let pay = if snapshot.pending_outcome == "cancel" {
-                "cancel"
+            let (pay, status): (String, EscrowStatus) = if stored.appealed {
+                if now <= stored.stall_deadline {
+                    continue;
+                }
+                // No appeal verdict: the first-instance outcome stands, appeal fee returns.
+                let back = if stored.appellant.is_empty() {
+                    stored.creator.clone()
+                } else {
+                    stored.appellant.clone()
+                };
+                Self::credit_plp(ab, &back, stored.appeal_held);
+                touched.push(back);
+                stored.appeal_held = 0;
+                let outcome = snapshot.pending_outcome.clone();
+                let status = Self::terminal_status(&outcome);
+                (outcome, status)
+            } else if !stored.pending_outcome.is_empty() {
+                if now <= stored.pending_deadline {
+                    continue;
+                }
+                let outcome = snapshot.pending_outcome.clone();
+                let status = Self::terminal_status(&outcome);
+                (outcome, status)
+            } else if stored.complained {
+                if now <= stored.stall_deadline {
+                    continue;
+                }
+                ("dispute-unresolved".to_string(), EscrowStatus::Refunded)
             } else {
-                snapshot.pending_outcome.as_str()
+                if now <= stored.lock_deadline {
+                    continue;
+                }
+                ("expire".to_string(), EscrowStatus::Expired)
             };
-            Self::apply_deal_credits(ab, &snapshot, pay);
+
+            Self::apply_deal_credits(ab, &snapshot, &pay);
+            touched.extend(Self::deal_addresses(&snapshot));
             stored.settle_tx_hash = format!("window:{id}");
             stored.phase = "Closed".into();
-            stored.status = if matches!(pay, "cancel" | "dispute-not-fulfilled") {
-                EscrowStatus::Refunded
-            } else {
-                EscrowStatus::Released
-            };
+            stored.status = status;
+            stored.closed_at = now;
         }
-        Ok(())
+        touched.sort();
+        touched.dedup();
+        Ok(touched)
+    }
+
+    fn terminal_status(outcome: &str) -> EscrowStatus {
+        if matches!(outcome, "cancel" | "dispute-not-fulfilled" | "dispute-unresolved") {
+            EscrowStatus::Refunded
+        } else {
+            EscrowStatus::Released
+        }
+    }
+
+    /// Everyone a deal close can pay.
+    fn deal_addresses(e: &Escrow) -> Vec<String> {
+        let mut out = vec![e.creator.clone(), e.beneficiary.clone(), e.node.clone()];
+        out.extend(e.volunteer_majority.iter().cloned());
+        out.extend(e.appeal_majority.iter().cloned());
+        for c in &e.conditions {
+            if !c.recipient_is_role() {
+                if let Some(a) = c.recipient_address() {
+                    out.push(a);
+                }
+            }
+        }
+        out.retain(|a| !a.is_empty());
+        out
+    }
+
+    /// Drop the bulky fields of a long-closed deal. Identity, parties, amounts, outcome
+    /// and hashes stay, so history and replay checks still work.
+    fn compact_closed(stored: &mut Escrow, now: u64) {
+        if stored.closed_at == 0 || now <= stored.closed_at.saturating_add(DEAL_RETENTION) {
+            return;
+        }
+        stored.terms = Vec::new();
+        stored.first_panel = Vec::new();
+        stored.second_panel = Vec::new();
+        stored.volunteer_majority = Vec::new();
+        stored.appeal_majority = Vec::new();
     }
 
     /// Settle with distinct auth / rules / status keys (cancel may apply reject rules).
@@ -1994,6 +2143,9 @@ impl State {
                 let conditions = tx
                     .lock_conditions()
                     .map_err(|e| StateError::Escrow(EscrowError::InvalidRules(e).to_string()))?;
+                let terms = tx
+                    .deal_terms()
+                    .map_err(|e| StateError::Escrow(EscrowError::InvalidRules(e).to_string()))?;
                 self.escrow_lock_with_conditions(
                     &tx.from,
                     rid,
@@ -2008,7 +2160,13 @@ impl State {
                     tx.fee_uplp,
                     Some(tx.nonce),
                     conditions,
-                )
+                )?;
+                if purpose == PURPOSE_DEAL {
+                    if let Some(t) = terms {
+                        self.deal_bind_terms_hash(rid, &t)?;
+                    }
+                }
+                Ok(())
             }
             TX_KIND_ESCROW_SETTLE => {
                 let rid = tx
@@ -2026,7 +2184,10 @@ impl State {
                     treasury: TREASURY_ADDRESS.to_string(),
                     burn: "burn".to_string(),
                             volunteer_majority: Vec::new(),
-                    terms: Vec::new(),
+                    terms: tx
+                        .deal_terms()
+                        .map_err(|e| StateError::Escrow(EscrowError::InvalidRules(e).to_string()))?
+                        .unwrap_or_default(),
         };
                 self.escrow_settle(
                     &tx.from,

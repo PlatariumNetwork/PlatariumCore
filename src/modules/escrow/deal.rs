@@ -71,6 +71,33 @@ pub fn deal_fee_uplp(amount: u128, disputed: bool) -> u128 {
 /// Mutual-confirm and first-instance verdict credits wait this many logical-time units.
 pub const DEAL_PEACEFUL_HOLD: u64 = 86_400;
 
+// --- Lifecycle clock -------------------------------------------------------------
+//
+// Every deadline below is in seconds of consensus block time ("logical time"; see
+// `State::begin_block`). The clock is the timestamp of the block being executed, never
+// the wall clock of the node, and it only moves forward.
+
+/// Seconds per day.
+pub const DEAL_DAY: u64 = 86_400;
+/// One block may move the clock forward by at most this much. Block timestamps are
+/// validated against wall time before they reach execution; this bound keeps a bad
+/// producer from expiring every deal in a single block.
+pub const DEAL_MAX_CLOCK_STEP: u64 = 7 * DEAL_DAY;
+/// Idle deal (nobody confirmed, cancelled or complained) is refunded to the creator after
+/// this many blocks unless an `expiry` condition says otherwise.
+pub const DEAL_DEFAULT_TTL: u64 = 30 * DEAL_DAY;
+/// Shortest and longest `expiry` a creator may ask for.
+pub const DEAL_MIN_TTL: u64 = 2 * DEAL_DAY;
+pub const DEAL_MAX_TTL: u64 = 365 * DEAL_DAY;
+/// A complaint with no verdict is closed as `dispute-unresolved` (creator refund) after this.
+pub const DEAL_DISPUTE_TTL: u64 = 7 * DEAL_DAY;
+/// An appeal with no verdict falls back to the first-instance verdict after this.
+pub const DEAL_APPEAL_TTL: u64 = 7 * DEAL_DAY;
+/// Smallest deal. Keeps dust deals from filling state: 1 PLP.
+pub const DEAL_MIN_AMOUNT_UPLP: u128 = MICRO_PLP_PER_PLP;
+/// A closed deal keeps its heavy fields (panels, terms bytes) this long, then is compacted.
+pub const DEAL_RETENTION: u64 = 30 * DEAL_DAY;
+
 /// Split `premium` among majority keys. Remainder μPLP goes one at a time in sort order.
 pub fn split_volunteer_premium(premium: u128, keys: &[String]) -> Vec<(String, u128)> {
     let mut ks: Vec<String> = keys

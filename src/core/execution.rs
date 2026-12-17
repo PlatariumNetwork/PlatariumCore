@@ -179,6 +179,9 @@ impl ExecutionLogic {
                 let conditions = tx.lock_conditions().map_err(|e| {
                     PlatariumError::State(format!("invalid escrow conditions: {e}"))
                 })?;
+                let terms = tx
+                    .deal_terms()
+                    .map_err(|e| PlatariumError::State(format!("invalid deal terms: {e}")))?;
                 state.escrow_lock_with_conditions(
                     &tx.from,
                     rid,
@@ -193,7 +196,13 @@ impl ExecutionLogic {
                     tx.fee_uplp,
                     Some(tx.nonce),
                     conditions,
-                )
+                )?;
+                if purpose == "deal" {
+                    if let Some(t) = terms {
+                        state.deal_bind_terms_hash(rid, &t)?;
+                    }
+                }
+                Ok(())
             }
             Some(TX_KIND_ESCROW_SETTLE) => {
                 let rid = tx.escrow_id().ok_or_else(|| {
@@ -209,7 +218,10 @@ impl ExecutionLogic {
                     treasury: TREASURY_ADDRESS.to_string(),
                     burn: "burn".to_string(),
                             volunteer_majority: Vec::new(),
-                    terms: Vec::new(),
+                    terms: tx
+                        .deal_terms()
+                        .map_err(|e| PlatariumError::State(format!("invalid deal terms: {e}")))?
+                        .unwrap_or_default(),
         };
                 state.escrow_settle(
                     &tx.from,

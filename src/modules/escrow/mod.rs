@@ -12,11 +12,13 @@ pub mod types;
 mod engine_tests;
 
 pub use conditions::{
-    conditions_hash, parse_conditions, split_beneficiary_credit, validate_conditions,
+    conditions_hash, lock_ttl, parse_conditions, split_beneficiary_credit, validate_conditions,
     validate_for_deal, Condition, ConditionError, CONDITION_PREFIX, MAX_CONDITIONS,
     MAX_FEE_BPS_TOTAL,
 };
 pub use deal::{
+    DEAL_APPEAL_TTL, DEAL_DEFAULT_TTL, DEAL_DISPUTE_TTL, DEAL_MAX_TTL, DEAL_MIN_AMOUNT_UPLP,
+    DEAL_MIN_TTL, DEAL_MAX_CLOCK_STEP, DEAL_RETENTION,
     deal_fee_uplp, deal_rules, hash_deal_terms, split_volunteer_premium, DEAL_PEACEFUL_HOLD,
     PANEL_GENERATION_FIRST, PANEL_GENERATION_SECOND, PANEL_INSTANCE_FIRST, PURPOSE_DEAL,
 };

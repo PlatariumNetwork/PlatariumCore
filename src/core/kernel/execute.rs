@@ -30,6 +30,7 @@ pub struct ExecuteOutcome {
 pub fn clone_state(state: &State) -> State {
     let s = State::new();
     s.restore(&state.snapshot());
+    s.set_logical_time(state.logical_time());
     s
 }
 
@@ -54,6 +55,10 @@ pub fn execute_ordered_batch(
     };
 
     let working = clone_state(pre_state);
+    // Block start: advance the clock to the block's timestamp and close every deal whose
+    // deadline has passed, before any of this block's txs run. The addresses it paid
+    // must be in the post-images or the durable store would miss the refunds.
+    let swept = working.begin_block(batch.timestamp)?;
     let mut receipts: Vec<TxReceipt> = Vec::with_capacity(batch.transactions.len());
     receipts.resize(
         batch.transactions.len(),
@@ -66,6 +71,7 @@ pub fn execute_ordered_batch(
         },
     );
     let mut touched: BTreeSet<String> = BTreeSet::new();
+    touched.extend(swept);
 
     if opts.parallel {
         execute_parallel_waves(&working, batch, &waves, &mut receipts, &mut touched)?;

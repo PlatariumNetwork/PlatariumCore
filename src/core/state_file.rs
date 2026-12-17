@@ -28,6 +28,9 @@ pub struct StateFileData {
     /// Full generic escrow records (JSON objects).
     #[serde(default)]
     pub escrows_json: Vec<String>,
+    /// Consensus timestamp of the last block that started on this state (deal deadlines).
+    #[serde(default)]
+    pub logical_time: u64,
 }
 
 impl StateFileData {
@@ -39,6 +42,7 @@ impl StateFileData {
             nonces: Vec::new(),
             contact_escrows: Vec::new(),
             escrows_json: Vec::new(),
+            logical_time: 0,
         }
     }
 
@@ -92,6 +96,7 @@ impl StateFileData {
             nonces,
             contact_escrows,
             escrows_json,
+            logical_time: state.logical_time(),
         }
     }
 
@@ -103,6 +108,7 @@ impl StateFileData {
             )));
         }
         let state = State::new();
+        state.set_logical_time(self.logical_time);
         for (addr, asset, bal_str) in self.asset_balances {
             let bal: u128 = bal_str
                 .parse()
@@ -283,6 +289,21 @@ pub fn state_validate_tx_json(path: &Path, tx_json: &str) -> Result<String> {
                 .map_err(|je| PlatariumError::State(je.to_string()))?
         )),
     }
+}
+
+/// Start a block on the state file: advance the clock and close due deals.
+pub fn state_begin_block_json(path: &Path, timestamp: u64) -> Result<String> {
+    with_state_file_mut(path, |state| {
+        let touched = state.begin_block(timestamp)?;
+        let root = state.create_snapshot().compute_state_root();
+        Ok(serde_json::json!({
+            "ok": true,
+            "timestamp": timestamp,
+            "closed_touched": touched,
+            "state_root": root,
+        }))
+    })
+    .map(|v| serde_json::to_string(&v).unwrap())
 }
 
 pub fn state_apply_tx_json(path: &Path, tx_json: &str) -> Result<String> {

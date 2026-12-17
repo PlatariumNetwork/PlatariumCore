@@ -232,6 +232,22 @@ impl Transaction {
             .map_err(|e| e.to_string())
     }
 
+    /// Terms text carried in `writes` as one `terms:<text>` entry (signed with the tx).
+    /// A lock binds its hash to the deal; a complaint or appeal must repeat the same text.
+    /// More than one entry is ambiguous and rejected.
+    pub fn deal_terms(&self) -> std::result::Result<Option<Vec<u8>>, String> {
+        let mut found: Option<Vec<u8>> = None;
+        for w in &self.writes {
+            if let Some(text) = w.strip_prefix("terms:") {
+                if found.is_some() {
+                    return Err("more than one terms entry".into());
+                }
+                found = Some(text.as_bytes().to_vec());
+            }
+        }
+        Ok(found)
+    }
+
     /// Escrow id from `escrow_id` or legacy `request_id_hash`.
     pub fn escrow_id(&self) -> Option<&str> {
         self.escrow_id

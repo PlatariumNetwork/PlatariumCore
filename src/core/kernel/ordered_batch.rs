@@ -10,6 +10,10 @@ pub struct OrderedBatch {
     pub batch_id: String,
     #[serde(default)]
     pub height: u64,
+    /// Consensus timestamp of this block (unix seconds). It is the deal clock. 0 means the
+    /// caller carries no time and no deadline can fire (older callers, unit tests).
+    #[serde(default)]
+    pub timestamp: u64,
     pub tx_digests: Vec<String>,
     pub transactions: Vec<Transaction>,
 }
@@ -25,11 +29,18 @@ impl OrderedBatch {
         let batch = Self {
             batch_id,
             height,
+            timestamp: 0,
             tx_digests,
             transactions,
         };
         batch.validate()?;
         Ok(batch)
+    }
+
+    /// Same batch carrying the block's consensus timestamp.
+    pub fn with_timestamp(mut self, timestamp: u64) -> Self {
+        self.timestamp = timestamp;
+        self
     }
 
     /// Ensure `tx_digests[i] == transactions[i].hash` and lengths match.
@@ -82,6 +93,7 @@ mod tests {
         let batch = OrderedBatch {
             batch_id: "b1".into(),
             height: 1,
+            timestamp: 0,
             tx_digests: vec!["wrong".into()],
             transactions: vec![tx],
         };

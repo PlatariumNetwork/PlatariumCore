@@ -128,7 +128,7 @@ pub struct Escrow {
     /// Locked, PendingRelease, PendingCancel, InDispute, PendingVerdict, InAppeal.
     #[serde(default)]
     pub phase: String,
-    /// Opening height plus 86,400. Compared as a block height.
+    /// Block time at which the pending close or verdict window ends (opening time plus the hold).
     #[serde(default)]
     pub pending_deadline: u64,
     #[serde(default)]
@@ -139,6 +139,23 @@ pub struct Escrow {
     /// SHA-256 of `conditions`; empty when there are none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub conditions_hash: String,
+    /// Block time (unix seconds) after which an idle deal (phase `Locked`, no outcome pending) is refunded.
+    /// 0 on deals locked before lifecycle deadlines; the first sweep gives them one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lock_deadline: u64,
+    /// Block time (unix seconds) after which a complaint or appeal with no verdict is closed by Core.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stall_deadline: u64,
+    /// Who filed the appeal and holds `appeal_held`; refunded if the appeal gets no verdict.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub appellant: String,
+    /// Block time at which the deal reached a terminal state. 0 while open.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub closed_at: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
